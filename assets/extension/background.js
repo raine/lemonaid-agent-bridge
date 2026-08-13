@@ -372,7 +372,10 @@
         portalVersion: this.staticConfig.expectedPortalVersion,
         mainScript: auth.mainScript,
         extensionBuildId: this.staticConfig.extensionBuildId,
-        capabilities: this.session.config.capabilities
+        capabilities: this.session.config.capabilities,
+        protocolVersion: this.session.identity.protocolVersion,
+        hostVersion: this.session.identity.hostVersion,
+        extensionVersion: this.session.extensionVersion
       };
     }
     async profile(auth) {

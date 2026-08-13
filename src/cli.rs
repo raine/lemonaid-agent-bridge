@@ -1,26 +1,29 @@
+use std::fmt::Write as _;
 use std::fs;
+use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::NaiveDate;
 use clap::{Args, CommandFactory, Parser, Subcommand};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use crate::bookkeeping_file::resolve_bookkeeping_file;
-use crate::capabilities::enabled_actions;
+use crate::capabilities::{EnabledActions, enabled_actions};
 use crate::config::{SUPPORTED_CAPABILITIES, config_path, load_config, socket_path};
 use crate::filesystem::{has_mode_0600, is_owned_by_current_user, is_socket};
-use crate::install::{InstallOptions, install_bridge};
+use crate::install::{HostRestartStatus, InstallOptions, InstallResult, install_bridge};
 use crate::protocol::{
-    Action, BankStatementPrepareParams, DocumentPdfParams, EmptyParams,
+    Action, BankStatementPrepareParams, DocumentPdfParams, EmptyParams, HOST_BUILD_VERSION,
     InvoiceAttachmentDownloadParams, InvoiceInventoryParams, InvoiceListParams,
-    InvoicePdfDownloadParams, MAX_SOCKET_RESPONSE_BYTES, PayrollFileDownloadParams,
-    PayrollInventoryParams, PayrollRecordParams, ReceiptListParams, RecordDownloadParams,
-    RecordParams, ReportParams, ReportPdfParams, document_types, payroll_record_types,
-    report_pdf_types, sign_request,
+    InvoicePdfDownloadParams, MAX_SOCKET_RESPONSE_BYTES, NATIVE_PROTOCOL_VERSION,
+    PayrollFileDownloadParams, PayrollInventoryParams, PayrollRecordParams, ReceiptListParams,
+    RecordDownloadParams, RecordParams, ReportParams, ReportPdfParams, document_types,
+    payroll_record_types, report_pdf_types, sign_request,
 };
 use crate::skill::{self, CodingAgentArg};
 
@@ -46,10 +49,10 @@ enum Command {
     Skill(SkillCommand),
     /// Print the private configuration file path
     ConfigPath,
-    /// Show enabled read capabilities and operations
-    Capabilities,
-    /// Verify Chrome, authentication, company scope, and a Firestore read
-    Doctor,
+    /// Show enabled capabilities and operations
+    Capabilities(OutputArgs),
+    /// Verify the Chrome connection and Lemonaid session
+    Doctor(OutputArgs),
     /// Read the active Lemonaid user and company profile
     Profile,
     /// Read monthly accounting status
@@ -87,6 +90,13 @@ enum Command {
         #[command(subcommand)]
         command: BankStatementsCommand,
     },
+}
+
+#[derive(Args)]
+struct OutputArgs {
+    /// Print machine-readable JSON
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -334,6 +344,23 @@ struct ReportDownloadArgs {
     output: PathBuf,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DoctorResult {
+    connected: bool,
+    business_id: String,
+    company_name: Option<String>,
+    customer_key: String,
+    customer_id: String,
+    portal_version: String,
+    main_script: String,
+    extension_build_id: String,
+    capabilities: Vec<String>,
+    protocol_version: Option<u8>,
+    host_version: Option<String>,
+    extension_version: Option<String>,
+}
+
 pub async fn run() -> Result<()> {
     let cli = Cli::parse();
     let Some(command) = cli.command else {
@@ -351,16 +378,9 @@ pub async fn run() -> Result<()> {
                 export_roots: args.export_roots,
             })?;
             if args.json {
-                print_json(&serde_json::to_value(result)?)?;
+                print_json(&serde_json::to_value(&result)?)?;
             } else {
-                println!("Lemonaid Agent Bridge installed.");
-                println!("extension files: {}", result.extension_path.display());
-                println!("extension ID: {}", result.extension_id);
-                println!("config: {}", result.config_path.display());
-                println!(
-                    "native host manifest: {}",
-                    result.native_host_manifest.display()
-                );
+                print!("{}", format_install(&result, ReportRenderer::auto()));
             }
             return Ok(());
         }
@@ -379,19 +399,44 @@ pub async fn run() -> Result<()> {
     }
 
     let (config, _) = load_config()?;
-    let action = match command {
-        Command::Install(_) | Command::Skill(_) | Command::ConfigPath => unreachable!(),
-        Command::Capabilities => {
-            print_json(&json!({
-                "businessId": config.business_id,
-                "capabilities": config.capabilities,
-                "supportedCapabilities": SUPPORTED_CAPABILITIES,
-                "operations": enabled_actions(&config.capabilities),
-                "readOnly": !config.capabilities.iter().any(|capability| capability.ends_with(".write")),
-            }))?;
+    match command {
+        Command::Capabilities(args) => {
+            let actions = enabled_actions(&config.capabilities);
+            if args.json {
+                print_json(&json!({
+                    "businessId": config.business_id,
+                    "capabilities": config.capabilities,
+                    "supportedCapabilities": SUPPORTED_CAPABILITIES,
+                    "operations": actions,
+                    "readOnly": !config.capabilities.iter().any(|capability| capability.ends_with(".write")),
+                }))?;
+            } else {
+                print!(
+                    "{}",
+                    format_capabilities(&config.capabilities, &actions, ReportRenderer::auto())
+                );
+            }
             return Ok(());
         }
-        Command::Doctor => Action::Doctor(EmptyParams {}),
+        Command::Doctor(args) => {
+            let result = request_host(&config.hmac_secret, Action::Doctor(EmptyParams {})).await?;
+            let doctor: DoctorResult = serde_json::from_value(result.clone())?;
+            validate_doctor(&config.business_id, &config.capabilities, &doctor)?;
+            if args.json {
+                print_json(&result)?;
+            } else {
+                print!("{}", format_doctor(doctor, ReportRenderer::auto()));
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    let action = match command {
+        Command::Install(_)
+        | Command::Skill(_)
+        | Command::ConfigPath
+        | Command::Capabilities(_)
+        | Command::Doctor(_) => unreachable!(),
         Command::Profile => Action::ProfileGet(EmptyParams {}),
         Command::Accounting { command } => match command {
             AccountingCommand::Status => Action::AccountingStatus(EmptyParams {}),
@@ -679,13 +724,377 @@ async fn read_host_response(stream: &mut UnixStream) -> Result<Value> {
 fn sanitize_terminal_text(text: &str) -> String {
     text.chars()
         .map(|character| {
-            if character.is_control() {
+            if character.is_control()
+                || matches!(
+                    character,
+                    '\u{061c}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+            {
                 '\u{fffd}'
             } else {
                 character
             }
         })
         .collect()
+}
+
+fn validate_doctor(
+    business_id: &str,
+    capabilities: &[String],
+    doctor: &DoctorResult,
+) -> Result<()> {
+    let protocol = doctor
+        .protocol_version
+        .map_or_else(|| "unknown".into(), |value| value.to_string());
+    ensure!(
+        doctor.protocol_version == Some(NATIVE_PROTOCOL_VERSION),
+        "Running native host protocol {protocol} is incompatible with CLI protocol \
+         {NATIVE_PROTOCOL_VERSION}. Reload Lemonaid Agent Bridge in chrome://extensions or \
+         restart Chrome."
+    );
+    ensure!(
+        doctor.host_version.as_deref() == Some(HOST_BUILD_VERSION),
+        "Running native host version {} differs from CLI version {HOST_BUILD_VERSION}. Reload \
+         Lemonaid Agent Bridge in chrome://extensions or restart Chrome.",
+        doctor.host_version.as_deref().unwrap_or("unknown")
+    );
+    ensure!(
+        doctor.extension_version.as_deref() == Some(HOST_BUILD_VERSION),
+        "Running extension version {} differs from CLI version {HOST_BUILD_VERSION}. Reload \
+         Lemonaid Agent Bridge in chrome://extensions or restart Chrome.",
+        doctor.extension_version.as_deref().unwrap_or("unknown")
+    );
+    ensure!(
+        doctor.connected
+            && doctor.business_id == business_id
+            && doctor.capabilities == capabilities,
+        "Running native host company scope differs from the local config. Reload Lemonaid Agent \
+         Bridge in chrome://extensions or restart Chrome."
+    );
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct ReportRenderer {
+    styled: bool,
+}
+
+impl ReportRenderer {
+    fn auto() -> Self {
+        Self {
+            styled: io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
+        }
+    }
+
+    #[cfg(test)]
+    fn plain() -> Self {
+        Self { styled: false }
+    }
+
+    #[cfg(test)]
+    fn styled() -> Self {
+        Self { styled: true }
+    }
+
+    fn paint(self, text: &str, style: &str) -> String {
+        if self.styled {
+            format!("\x1b[{style}m{text}\x1b[0m")
+        } else {
+            text.to_owned()
+        }
+    }
+
+    fn write_title(self, output: &mut String, title: &str) {
+        writeln!(output, "{}", self.paint(title, "1;38;2;45;174;135")).unwrap();
+    }
+
+    fn write_heading(self, output: &mut String, title: &str) {
+        output.push('\n');
+        writeln!(output, "{}", self.paint(title, "1;36")).unwrap();
+        if !self.styled {
+            writeln!(output, "{}", "-".repeat(title.chars().count())).unwrap();
+        }
+    }
+
+    fn write_rows(self, output: &mut String, rows: &[ReportRow]) {
+        let label_width = rows
+            .iter()
+            .map(|row| row.label.chars().count())
+            .max()
+            .unwrap_or_default();
+        for row in rows {
+            let label = format!("{:<label_width$}", row.label);
+            if self.styled {
+                writeln!(
+                    output,
+                    "  {} {}  {}",
+                    self.paint(row.status.icon(), row.status.icon_style()),
+                    self.paint(&label, row.status.label_style()),
+                    self.paint(&row.value, "38;2;150;150;150"),
+                )
+                .unwrap();
+            } else {
+                writeln!(output, "  {} {label}  {}", row.status.marker(), row.value).unwrap();
+            }
+        }
+    }
+
+    fn write_section(self, output: &mut String, title: &str, rows: &[ReportRow]) {
+        self.write_heading(output, title);
+        self.write_rows(output, rows);
+    }
+
+    fn write_steps(self, output: &mut String, steps: &[&str]) {
+        for (index, step) in steps.iter().enumerate() {
+            let number = format!("{}.", index + 1);
+            if self.styled {
+                writeln!(
+                    output,
+                    "  {}  {}",
+                    self.paint(&number, "1;38;2;45;174;135"),
+                    self.paint(step, "38;2;150;150;150"),
+                )
+                .unwrap();
+            } else {
+                writeln!(output, "  {number} {step}").unwrap();
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReportStatus {
+    Ok,
+    Warning,
+    Error,
+    Info,
+}
+
+impl ReportStatus {
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Warning | Self::Error => "!!",
+            Self::Info => "..",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Ok => "✓",
+            Self::Warning => "!",
+            Self::Error => "✗",
+            Self::Info => "·",
+        }
+    }
+
+    fn icon_style(self) -> &'static str {
+        match self {
+            Self::Ok => "1;32",
+            Self::Warning => "1;33",
+            Self::Error => "1;31",
+            Self::Info => "1;90",
+        }
+    }
+
+    fn label_style(self) -> &'static str {
+        match self {
+            Self::Ok | Self::Warning | Self::Error => "37",
+            Self::Info => "90",
+        }
+    }
+}
+
+struct ReportRow {
+    status: ReportStatus,
+    label: String,
+    value: String,
+}
+
+impl ReportRow {
+    fn new(status: ReportStatus, label: impl Into<String>, value: impl Into<String>) -> Self {
+        let label = label.into();
+        let value = value.into();
+        Self {
+            status,
+            label: sanitize_terminal_text(&label),
+            value: sanitize_terminal_text(&value),
+        }
+    }
+}
+
+fn format_install(result: &InstallResult, renderer: ReportRenderer) -> String {
+    let mut output = String::new();
+    renderer.write_title(&mut output, "lemonaid install");
+    renderer.write_section(
+        &mut output,
+        "Installation",
+        &[
+            ReportRow::new(
+                ReportStatus::Ok,
+                "config file",
+                result.config_path.to_string_lossy(),
+            ),
+            ReportRow::new(
+                ReportStatus::Ok,
+                "extension files",
+                result.extension_path.to_string_lossy(),
+            ),
+            ReportRow::new(ReportStatus::Info, "extension id", result.extension_id),
+            ReportRow::new(
+                ReportStatus::Ok,
+                "native host",
+                result.native_host_manifest.to_string_lossy(),
+            ),
+            ReportRow::new(
+                match result.host_restart {
+                    HostRestartStatus::Requested => ReportStatus::Ok,
+                    HostRestartStatus::NotRunning => ReportStatus::Info,
+                    HostRestartStatus::ManualRequired => ReportStatus::Warning,
+                },
+                "active host",
+                match result.host_restart {
+                    HostRestartStatus::Requested => "restart requested",
+                    HostRestartStatus::NotRunning => "starts on demand",
+                    HostRestartStatus::ManualRequired => "extension reload required",
+                },
+            ),
+        ],
+    );
+    renderer.write_heading(&mut output, "Next steps");
+    renderer.write_steps(
+        &mut output,
+        &[
+            "In chrome://extensions, load or reload the unpacked extension.",
+            "Open or reload the configured Lemonaid tab.",
+            "Run lemonaid doctor.",
+        ],
+    );
+    output
+}
+
+fn format_capabilities(
+    capabilities: &[String],
+    actions: &EnabledActions,
+    renderer: ReportRenderer,
+) -> String {
+    let mut output = String::new();
+    renderer.write_title(&mut output, "lemonaid capabilities");
+    let capability_rows = SUPPORTED_CAPABILITIES
+        .iter()
+        .map(|capability| {
+            let enabled = capabilities.iter().any(|item| item == capability);
+            ReportRow::new(
+                if enabled {
+                    ReportStatus::Ok
+                } else {
+                    ReportStatus::Info
+                },
+                *capability,
+                if enabled { "enabled" } else { "disabled" },
+            )
+        })
+        .collect::<Vec<_>>();
+    renderer.write_section(&mut output, "Capabilities", &capability_rows);
+
+    let operation_rows = actions
+        .iter()
+        .map(|(action, enabled)| {
+            ReportRow::new(
+                if enabled {
+                    ReportStatus::Ok
+                } else {
+                    ReportStatus::Info
+                },
+                action,
+                if enabled { "enabled" } else { "disabled" },
+            )
+        })
+        .collect::<Vec<_>>();
+    renderer.write_section(&mut output, "Operations", &operation_rows);
+    output
+}
+
+fn format_doctor(doctor: DoctorResult, renderer: ReportRenderer) -> String {
+    let mut output = String::new();
+    renderer.write_title(&mut output, "lemonaid doctor");
+    renderer.write_section(
+        &mut output,
+        "Connection",
+        &[
+            ReportRow::new(
+                if doctor.connected {
+                    ReportStatus::Ok
+                } else {
+                    ReportStatus::Error
+                },
+                "Chrome bridge",
+                if doctor.connected {
+                    "connected"
+                } else {
+                    "disconnected"
+                },
+            ),
+            ReportRow::new(ReportStatus::Ok, "Lemonaid session", "authenticated"),
+            ReportRow::new(
+                ReportStatus::Ok,
+                "native protocol",
+                doctor
+                    .protocol_version
+                    .map_or_else(|| "unknown".into(), |value| value.to_string()),
+            ),
+            ReportRow::new(
+                ReportStatus::Ok,
+                "host version",
+                doctor.host_version.as_deref().unwrap_or("unknown"),
+            ),
+            ReportRow::new(
+                ReportStatus::Ok,
+                "extension version",
+                doctor.extension_version.as_deref().unwrap_or("unknown"),
+            ),
+        ],
+    );
+    renderer.write_section(
+        &mut output,
+        "Company",
+        &[
+            ReportRow::new(
+                ReportStatus::Info,
+                "name",
+                doctor.company_name.as_deref().unwrap_or("unknown"),
+            ),
+            ReportRow::new(ReportStatus::Info, "business id", doctor.business_id),
+            ReportRow::new(ReportStatus::Info, "customer key", doctor.customer_key),
+            ReportRow::new(ReportStatus::Info, "customer id", doctor.customer_id),
+        ],
+    );
+
+    let capability_rows = doctor
+        .capabilities
+        .into_iter()
+        .map(|capability| ReportRow::new(ReportStatus::Ok, capability, "enabled"))
+        .collect::<Vec<_>>();
+    renderer.write_section(&mut output, "Capabilities", &capability_rows);
+    renderer.write_section(
+        &mut output,
+        "Portal probe",
+        &[
+            ReportRow::new(ReportStatus::Ok, "company scope", "resolved"),
+            ReportRow::new(ReportStatus::Info, "portal version", doctor.portal_version),
+            ReportRow::new(ReportStatus::Info, "main script", doctor.main_script),
+            ReportRow::new(
+                ReportStatus::Info,
+                "extension build",
+                doctor.extension_build_id,
+            ),
+        ],
+    );
+    output
 }
 
 fn print_json(value: &Value) -> Result<()> {
@@ -815,5 +1224,138 @@ mod tests {
             }
         }
         assert_described(Cli::command(), "lemonaid");
+    }
+
+    fn doctor_result() -> DoctorResult {
+        DoctorResult {
+            connected: true,
+            business_id: "1234567-8".into(),
+            company_name: Some("Example Oy".into()),
+            customer_key: "customer-key".into(),
+            customer_id: "customer-id".into(),
+            portal_version: "2026.08".into(),
+            main_script: "main.js".into(),
+            extension_build_id: "a".repeat(64),
+            capabilities: vec!["profile.read".into()],
+            protocol_version: Some(NATIVE_PROTOCOL_VERSION),
+            host_version: Some(HOST_BUILD_VERSION.into()),
+            extension_version: Some(HOST_BUILD_VERSION.into()),
+        }
+    }
+
+    #[test]
+    fn renders_plain_capabilities_as_a_scannable_status_report() {
+        let configured = vec!["profile.read".into(), "bank-statements.write".into()];
+        let output = format_capabilities(
+            &configured,
+            &enabled_actions(&configured),
+            ReportRenderer::plain(),
+        );
+
+        assert!(output.starts_with("lemonaid capabilities\n\nCapabilities\n------------\n"));
+        assert!(
+            output
+                .lines()
+                .any(|line| line.starts_with("  ok profile.read") && line.ends_with("enabled"))
+        );
+        assert!(
+            output
+                .lines()
+                .any(|line| line.starts_with("  .. accounting.read") && line.ends_with("disabled"))
+        );
+        assert!(output.contains("\nOperations\n----------\n"));
+        assert!(
+            output
+                .lines()
+                .any(|line| line.starts_with("  ok doctor") && line.ends_with("enabled"))
+        );
+        assert!(
+            output
+                .lines()
+                .any(|line| line.starts_with("  .. invoices.list") && line.ends_with("disabled"))
+        );
+        assert!(!output.contains("\x1b["));
+    }
+
+    #[test]
+    fn renders_styled_doctor_connection_company_and_probe() {
+        let output = format_doctor(doctor_result(), ReportRenderer::styled());
+
+        assert!(output.starts_with(
+            "\x1b[1;38;2;45;174;135mlemonaid doctor\x1b[0m\n\n\x1b[1;36mConnection\x1b[0m\n"
+        ));
+        assert!(output.contains("\x1b[1;32m✓\x1b[0m"));
+        assert!(output.contains("\x1b[1;90m·\x1b[0m"));
+        assert!(output.contains("Example Oy"));
+        assert!(output.contains("1234567-8"));
+        assert!(output.contains("\x1b[38;2;150;150;150mresolved\x1b[0m"));
+    }
+
+    #[test]
+    fn renders_failed_doctor_check_in_red() {
+        let mut doctor = doctor_result();
+        doctor.connected = false;
+        let output = format_doctor(doctor, ReportRenderer::styled());
+
+        assert!(output.contains("\x1b[1;31m✗\x1b[0m"));
+        assert!(output.contains("\x1b[38;2;150;150;150mdisconnected\x1b[0m"));
+    }
+
+    #[test]
+    fn rejects_stale_doctor_identity_and_scope() {
+        let mut doctor = doctor_result();
+        assert!(validate_doctor("1234567-8", &["profile.read".into()], &doctor).is_ok());
+
+        doctor.protocol_version = Some(NATIVE_PROTOCOL_VERSION + 1);
+        assert!(
+            validate_doctor("1234567-8", &["profile.read".into()], &doctor)
+                .unwrap_err()
+                .to_string()
+                .contains("protocol")
+        );
+        doctor.protocol_version = Some(NATIVE_PROTOCOL_VERSION);
+        doctor.business_id = "7654321-0".into();
+        assert!(
+            validate_doctor("1234567-8", &["profile.read".into()], &doctor)
+                .unwrap_err()
+                .to_string()
+                .contains("company scope")
+        );
+    }
+
+    #[test]
+    fn renders_install_paths_and_next_steps_in_plain_text() {
+        let result = InstallResult {
+            config_path: "/support/config.json".into(),
+            extension_id: "extension-id",
+            extension_path: "/support/extension".into(),
+            native_host_manifest: "/chrome/native-host.json".into(),
+            host_restart: HostRestartStatus::Requested,
+        };
+        let output = format_install(&result, ReportRenderer::plain());
+
+        assert!(
+            output.starts_with("lemonaid install\n\nInstallation\n------------\n  ok config file")
+        );
+        assert!(output.contains("/support/config.json"));
+        assert!(output.contains("  .. extension id     extension-id\n"));
+        assert!(output.contains("Next steps\n----------\n"));
+        assert!(output.ends_with("  3. Run lemonaid doctor.\n"));
+        assert!(!output.contains("\x1b["));
+    }
+
+    #[test]
+    fn parses_json_output_for_human_facing_reports() {
+        let capabilities = Cli::try_parse_from(["lemonaid", "capabilities", "--json"]).unwrap();
+        assert!(matches!(
+            capabilities.command,
+            Some(Command::Capabilities(OutputArgs { json: true }))
+        ));
+
+        let doctor = Cli::try_parse_from(["lemonaid", "doctor", "--json"]).unwrap();
+        assert!(matches!(
+            doctor.command,
+            Some(Command::Doctor(OutputArgs { json: true }))
+        ));
     }
 }

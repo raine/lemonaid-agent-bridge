@@ -163,15 +163,19 @@ The initial unpacked-extension load remains a manual Chrome step.
 | `files.download` | Combines with the relevant read capability for receipt, invoice, report, company document, and payroll file downloads |
 | `bank-statements.write` | `bank-statements.prepare` |
 
-`lemonaid capabilities` prints the configured capabilities, supported
-capabilities, and operation allowlist without contacting Lemonaid.
+`lemonaid capabilities` prints a human-readable status report of configured
+capabilities and allowed operations without contacting Lemonaid. Add `--json`
+for the configured company, supported capabilities, operation allowlist, and
+read-only status as machine-readable JSON.
 
 ## Read commands
 
-Verify the live connection:
+Verify the live connection with a human-readable connection, company,
+capability, and portal-probe report. Add `--json` for the underlying response:
 
 ```sh
 lemonaid doctor
+lemonaid doctor --json
 lemonaid profile
 lemonaid accounting status
 ```

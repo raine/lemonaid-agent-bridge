@@ -62,6 +62,12 @@ pub fn required_capabilities(action: &Action) -> &'static [&'static str] {
 #[derive(Debug, PartialEq, Eq)]
 pub struct EnabledActions(Vec<(&'static str, bool)>);
 
+impl EnabledActions {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&'static str, bool)> + '_ {
+        self.0.iter().copied()
+    }
+}
+
 impl Serialize for EnabledActions {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
