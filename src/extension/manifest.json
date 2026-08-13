@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "Lemonaid Agent Bridge",
+  "version": "0.1.0",
+  "description": "Gives local agents capability-scoped Lemonaid access through a signed-in Chrome session without exporting credentials.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsN5BOAqTa0tWqCFzSDHmyNv4N92xlZniRfS3AMyRzvVkQK3ImjxV9X1BBR9zL2guYZJqJ7tfJ6gJ7YvIt36PeEf59CmFiwK+tdHMGf1+zgwhfOcxAk9L3sU8PV6UmrNVoxzblSQZiYw9nErdENfVK5m/yytI2dB9a1uWeRWtWTBq3tKMR7AIlS1HGX1QD7LyHlAduSBRDEpne86slF7MPiK7kDfiDBHWacjuKY90i/qbuWj22aFhb4kIUvdtpF0fGFWgjjGNjpCMOQJEvNMM7AMYQHwIBGw36lxTqVR7ghB6toorN3kQxkt5+NIgFUN/aZ1meHjXYqixbIdOk0s4FwIDAQAB",
+  "minimum_chrome_version": "105",
+  "permissions": ["nativeMessaging", "scripting", "storage"],
+  "host_permissions": [
+    "https://lemonaid.lemontree.fi/*",
+    "https://firestore.googleapis.com/*",
+    "https://europe-west1-eu-lemonaid.cloudfunctions.net/*",
+    "https://securetoken.googleapis.com/*",
+    "https://secure.salaxy.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://lemonaid.lemontree.fi/*"],
+      "js": ["config.js", "content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

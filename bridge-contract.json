@@ -1,0 +1,76 @@
+{
+  "versions": {
+    "signedRequest": 1,
+    "nativeProtocol": 2,
+    "host": "0.1.0",
+    "extension": "0.1.0",
+    "extensionManifest": 3
+  },
+  "identity": {
+    "nativeHostName": "app.lemonaid_agent_bridge",
+    "extensionId": "ilcnbdgdhdnfijgoacbafncnclbgejme"
+  },
+  "origins": {
+    "portal": "https://lemonaid.lemontree.fi",
+    "firestore": "https://firestore.googleapis.com",
+    "functions": "https://europe-west1-eu-lemonaid.cloudfunctions.net",
+    "token": "https://securetoken.googleapis.com",
+    "payroll": "https://secure.salaxy.com"
+  },
+  "firebase": {
+    "projectId": "eu-lemonaid"
+  },
+  "portalLock": {
+    "version": "1.0.710",
+    "mainScript": "/main-AV6PP6NU.js"
+  },
+  "actions": {
+    "doctor": [],
+    "profile.get": ["profile.read"],
+    "accounting.status": ["accounting.read"],
+    "receipts.list": ["receipts.read"],
+    "receipts.get": ["receipts.read"],
+    "receipts.pdf.download": ["receipts.read", "files.download"],
+    "invoices.list": ["invoices.read"],
+    "invoices.inventory": ["invoices.read"],
+    "invoices.get": ["invoices.read"],
+    "invoices.pdf.download": ["invoices.read", "files.download"],
+    "invoices.attachment.download": ["invoices.read", "files.download"],
+    "reports.get": ["reports.read"],
+    "reports.pdf.download": ["reports.read", "files.download"],
+    "documents.list": ["documents.read"],
+    "documents.pdf.download": ["documents.read", "files.download"],
+    "payroll.inventory": ["payroll.read"],
+    "payroll.record.get": ["payroll.read"],
+    "payroll.file.download": ["payroll.read", "files.download"],
+    "bank-statements.prepare": ["bank-statements.write"]
+  },
+  "readOnly": false,
+  "limits": {
+    "maxResults": 2000,
+    "maxApiResponseBytes": 16777216,
+    "maxAccountsPerReport": 64,
+    "maxUploadBytes": 26214400,
+    "maxDownloadBytes": 1073741824,
+    "downloadChunkBytes": 491520
+  },
+  "nativeMessaging": {
+    "hostToExtension": [
+      "host_ready",
+      "host_restart",
+      "command",
+      "statement_start",
+      "statement_chunk",
+      "statement_end"
+    ],
+    "extensionToHost": [
+      "tab_ready",
+      "tab_unavailable",
+      "host_rejected",
+      "download_start",
+      "download_chunk",
+      "download_end",
+      "result"
+    ]
+  }
+}
