@@ -5,8 +5,7 @@ Lemonaid company through an existing signed-in Chrome session. Browser
 credentials remain in Chrome. The local CLI exposes named bookkeeping operations
 instead of a generic authenticated network proxy.
 
-The bridge targets the customer portal at `https://lemonaid.lemontree.fi`. It is
-independent of the similarly named Holvi bridge.
+The bridge targets the customer portal at `https://lemonaid.lemontree.fi`.
 
 Available operations:
 
