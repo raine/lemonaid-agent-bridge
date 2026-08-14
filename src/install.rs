@@ -15,8 +15,9 @@ use sha2::{Digest, Sha256};
 
 use crate::bookkeeping_file::resolve_upload_root;
 use crate::config::{
-    BridgeConfig, DEFAULT_MAX_FILE_BYTES, EXTENSION_ID, EXTENSION_ORIGIN, HOST_NAME,
-    SUPPORTED_CAPABILITIES, default_config_path, socket_path, validate_business_id,
+    BridgeConfig, DEFAULT_MAX_DOWNLOAD_BYTES, DEFAULT_MAX_FILE_BYTES, EXTENSION_ID,
+    EXTENSION_ORIGIN, HOST_NAME, SUPPORTED_CAPABILITIES, default_config_path, socket_path,
+    validate_business_id,
 };
 use crate::filesystem::{has_mode_0600, is_owned_by_current_user, is_socket, resolve_export_root};
 use crate::protocol::{Action, EmptyParams, sign_request};
@@ -44,7 +45,6 @@ pub struct InstallOptions {
     pub capabilities: Vec<String>,
     pub upload_roots: Vec<PathBuf>,
     pub export_roots: Vec<PathBuf>,
-    pub max_download_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -123,7 +123,7 @@ pub fn install_bridge(options: InstallOptions) -> Result<InstallResult> {
         upload_roots,
         export_roots,
         max_file_bytes: DEFAULT_MAX_FILE_BYTES,
-        max_download_bytes: options.max_download_bytes,
+        max_download_bytes: DEFAULT_MAX_DOWNLOAD_BYTES,
         hmac_secret: reusable_secret(&config_path).unwrap_or_else(random_secret),
     }
     .validate()?;

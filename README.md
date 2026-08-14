@@ -83,8 +83,8 @@ cargo build --locked
 ## Install
 
 Run `lemonaid install` in a terminal for interactive setup. Existing company,
-capabilities, approved folders, and download-size limit appear as defaults, so
-pressing Enter through the prompts reinstalls the saved configuration.
+capabilities, and approved folders appear as defaults, so pressing Enter through
+the prompts reinstalls the saved configuration.
 
 ```sh
 lemonaid install
@@ -111,8 +111,7 @@ Configure read access:
 ```
 
 Scripted installs accept repeated `--capability`, `--upload-root`, and
-`--export-root` options. Use `--max-download-bytes BYTES` to override the
-default per-download limit.
+`--export-root` options.
 
 Authorize source-file downloads into the bookkeeping archive:
 

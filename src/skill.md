@@ -181,10 +181,10 @@ lemonaid install \
 
 - Repeat `--capability`, `--upload-root`, and `--export-root` for each approved
   value in scripted installs.
-- Interactive installation remembers the Business ID, capabilities, folder
-  roots, and download-size limit. Arrow keys move through capabilities, Space
-  toggles them, and Enter confirms. Empty text answers keep remembered values,
-  while `-` clears a folder list.
+- Interactive installation remembers the Business ID, capabilities, and folder
+  roots. Arrow keys move through capabilities, Space toggles them, and Enter
+  confirms. Empty text answers keep remembered values, while `-` clears a folder
+  list.
 - `files.download` requires at least one export root.
 
 Statement writes require a dedicated capability and approved root:

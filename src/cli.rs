@@ -15,10 +15,7 @@ use tokio::net::UnixStream;
 
 use crate::bookkeeping_file::resolve_bookkeeping_file;
 use crate::capabilities::{EnabledActions, enabled_actions};
-use crate::config::{
-    BridgeConfig, DEFAULT_MAX_DOWNLOAD_BYTES, SUPPORTED_CAPABILITIES, config_path, load_config,
-    socket_path,
-};
+use crate::config::{BridgeConfig, SUPPORTED_CAPABILITIES, config_path, load_config, socket_path};
 use crate::filesystem::{has_mode_0600, is_owned_by_current_user, is_socket};
 use crate::install::{HostRestartStatus, InstallOptions, InstallResult, install_bridge};
 use crate::protocol::{
@@ -117,9 +114,6 @@ struct InstallArgs {
     /// Allow downloads into this directory or its children (repeatable)
     #[arg(long = "export-root")]
     export_roots: Vec<PathBuf>,
-    /// Maximum bytes accepted for one download
-    #[arg(long)]
-    max_download_bytes: Option<u64>,
     /// Print machine-readable JSON
     #[arg(long)]
     json: bool,
@@ -129,7 +123,6 @@ trait InstallPrompts {
     fn required_text(&mut self, label: &str, default: Option<&str>) -> Result<String>;
     fn capabilities(&mut self, defaults: &[String]) -> Result<Vec<String>>;
     fn paths(&mut self, label: &str, defaults: &[PathBuf], required: bool) -> Result<Vec<PathBuf>>;
-    fn positive_u64(&mut self, label: &str, default: u64) -> Result<u64>;
 }
 
 struct TerminalInstallPrompts {
@@ -201,14 +194,6 @@ impl InstallPrompts for TerminalInstallPrompts {
             eprintln!("At least one folder is required by the selected capabilities.");
         }
     }
-
-    fn positive_u64(&mut self, label: &str, default: u64) -> Result<u64> {
-        Input::<u64>::with_theme(&self.theme)
-            .with_prompt(label)
-            .default(default)
-            .interact_text()
-            .with_context(|| format!("Unable to read {label}."))
-    }
 }
 
 fn path_list(value: &str, defaults: &[PathBuf]) -> Vec<PathBuf> {
@@ -266,24 +251,11 @@ fn interactive_install_options<P: InstallPrompts>(
     } else {
         args.export_roots
     };
-    let max_download_default = previous
-        .map(|config| config.max_download_bytes)
-        .unwrap_or(DEFAULT_MAX_DOWNLOAD_BYTES);
-    let max_download_bytes = match args.max_download_bytes {
-        Some(value) => value,
-        None => prompts.positive_u64("Maximum download bytes", max_download_default)?,
-    };
-    ensure!(
-        max_download_bytes > 0,
-        "Maximum download bytes must be positive."
-    );
-
     Ok(InstallOptions {
         business_id,
         capabilities,
         upload_roots,
         export_roots,
-        max_download_bytes,
     })
 }
 
@@ -297,9 +269,6 @@ fn install_options(args: InstallArgs) -> Result<(InstallOptions, bool)> {
                 capabilities: args.capabilities,
                 upload_roots: args.upload_roots,
                 export_roots: args.export_roots,
-                max_download_bytes: args
-                    .max_download_bytes
-                    .unwrap_or(DEFAULT_MAX_DOWNLOAD_BYTES),
             },
             json_output,
         ));
@@ -1414,7 +1383,6 @@ mod tests {
         };
         assert!(args.business_id.is_none());
         assert!(args.capabilities.is_empty());
-        assert!(args.max_download_bytes.is_none());
     }
 
     #[derive(Default)]
@@ -1440,10 +1408,6 @@ mod tests {
         ) -> Result<Vec<PathBuf>> {
             Ok(defaults.to_vec())
         }
-
-        fn positive_u64(&mut self, _label: &str, default: u64) -> Result<u64> {
-            Ok(default)
-        }
     }
 
     #[test]
@@ -1463,7 +1427,6 @@ mod tests {
             capabilities: Vec::new(),
             upload_roots: Vec::new(),
             export_roots: Vec::new(),
-            max_download_bytes: None,
             json: false,
         };
         let mut prompts = RememberingPrompts::default();
@@ -1474,7 +1437,6 @@ mod tests {
         assert_eq!(options.capabilities, previous.capabilities);
         assert_eq!(options.upload_roots, previous.upload_roots);
         assert_eq!(options.export_roots, previous.export_roots);
-        assert_eq!(options.max_download_bytes, previous.max_download_bytes);
         assert_eq!(prompts.capability_defaults, previous.capabilities);
     }
 
