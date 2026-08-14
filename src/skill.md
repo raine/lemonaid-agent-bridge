@@ -6,7 +6,7 @@ through its existing signed-in Chrome session. Authentication stays in Chrome.
 ## Start here
 
 - Run `lemonaid capabilities` before choosing a workflow.
-- Run `lemonaid doctor` when the session, company scope, or portal version is
+- Run `lemonaid doctor` when the session, company scope, or bridge connection is
   unclear.
 - Keep a signed-in `https://lemonaid.lemontree.fi` tab open.
 - Use named operations only. Never work around the CLI with direct authenticated
@@ -209,8 +209,6 @@ installs detect extension build changes and reconnect open Lemonaid tabs.
   access to sibling directories.
 - Export roots authorize downloaded files flowing into the local archive. They
   do not authorize portal mutations or replacement of existing files.
-- The bridge is pinned to one portal build. A bundle-version error requires code
-  review before updating the pin.
 - Capability, path, ownership, checksum, duplicate, timeout, and company-scope
   errors are integrity checks. Surface the error and correct the stated input or
   environment.

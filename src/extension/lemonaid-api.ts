@@ -438,7 +438,6 @@ export class LemonaidApi {
       companyName: scope.customer.fields.nimi || null,
       customerKey: scope.customerKey,
       customerId: scope.customerId,
-      portalVersion: this.staticConfig.expectedPortalVersion,
       mainScript: auth.mainScript,
       extensionBuildId: this.staticConfig.extensionBuildId,
       capabilities: this.session.config.capabilities,

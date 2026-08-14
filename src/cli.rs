@@ -521,7 +521,6 @@ struct DoctorResult {
     company_name: Option<String>,
     customer_key: String,
     customer_id: String,
-    portal_version: String,
     main_script: String,
     extension_build_id: String,
     capabilities: Vec<String>,
@@ -1250,7 +1249,6 @@ fn format_doctor(doctor: DoctorResult, renderer: ReportRenderer) -> String {
         "Portal probe",
         &[
             ReportRow::new(ReportStatus::Ok, "company scope", "resolved"),
-            ReportRow::new(ReportStatus::Info, "portal version", doctor.portal_version),
             ReportRow::new(ReportStatus::Info, "main script", doctor.main_script),
             ReportRow::new(
                 ReportStatus::Info,
@@ -1472,7 +1470,6 @@ mod tests {
             company_name: Some("Example Oy".into()),
             customer_key: "customer-key".into(),
             customer_id: "customer-id".into(),
-            portal_version: "2026.08".into(),
             main_script: "main.js".into(),
             extension_build_id: "a".repeat(64),
             capabilities: vec!["profile.read".into()],

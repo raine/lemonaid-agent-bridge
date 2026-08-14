@@ -20,10 +20,6 @@
   "firebase": {
     "projectId": "eu-lemonaid"
   },
-  "portalLock": {
-    "version": "1.0.710",
-    "mainScript": "/main-AV6PP6NU.js"
-  },
   "actions": {
     "doctor": [],
     "profile.get": ["profile.read"],

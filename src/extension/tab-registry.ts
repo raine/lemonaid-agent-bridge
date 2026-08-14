@@ -273,11 +273,6 @@ export class TabRegistry {
       throw new Error("Open the configured signed-in Lemonaid tab in Chrome.");
     }
     const [tabId, connection] = tab;
-    if (connection.mainScript !== this.staticConfig.expectedMainScript) {
-      throw new Error(
-        `Lemonaid application bundle changed. Expected ${this.staticConfig.expectedMainScript}, received ${connection.mainScript || "unknown"}. Review the portal before updating the bridge.`,
-      );
-    }
     const results = await chrome.scripting.executeScript({
       target: { tabId },
       world: "MAIN",

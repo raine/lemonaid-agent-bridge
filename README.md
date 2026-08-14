@@ -2,22 +2,15 @@
 
 `lemonaid-agent-bridge` gives local agents capability-scoped access to one
 Lemonaid company through an existing signed-in Chrome session. Browser
-credentials remain in Chrome. The local CLI exposes named bookkeeping
-operations instead of a generic authenticated network proxy.
+credentials remain in Chrome. The local CLI exposes named bookkeeping operations
+instead of a generic authenticated network proxy.
 
-The bridge targets the customer portal at
-`https://lemonaid.lemontree.fi`. It is independent of the similarly named Holvi
-bridge.
-
-## Status
-
-The bridge is locked to Lemonaid portal version `1.0.710` and application bundle
-`/main-AV6PP6NU.js`. It fails closed when the portal bundle changes so that
-internal API changes must be reviewed before use.
+The bridge targets the customer portal at `https://lemonaid.lemontree.fi`. It is
+independent of the similarly named Holvi bridge.
 
 Available operations:
 
-- verify the signed-in company and portal version;
+- verify the signed-in company and bridge connection;
 - read the current user and company profile;
 - read monthly accounting status;
 - list and inspect purchase receipts, sales receipts, bank statements, and
@@ -28,8 +21,8 @@ Available operations:
   including modules whose record lists are empty;
 - fetch structured income statements, balance sheets, official reports, and
   account drilldowns;
-- inventory and download financial statements, board minutes, and annual
-  meeting minutes for every company fiscal year;
+- inventory and download financial statements, board minutes, and annual meeting
+  minutes for every company fiscal year;
 - inventory payroll calculations, payrolls, employments, tax cards, files, and
   company settings through Lemonaid's embedded payroll backend;
 - download receipt PDFs, exact invoice versions, invoice attachments, report
@@ -95,25 +88,7 @@ Enter to confirm. Folder prompts accept semicolon-separated paths. Press Enter
 to retain a remembered folder list or enter `-` to clear it.
 
 For scripts, supply the Business ID and at least one capability explicitly.
-Configure read access:
-
-```sh
-./target/debug/lemonaid install \
-  --business-id 1234567-8 \
-  --capability profile.read \
-  --capability accounting.read \
-  --capability receipts.read \
-  --capability invoices.read \
-  --capability reports.read \
-  --capability documents.read \
-  --capability payroll.read \
-  --json
-```
-
-Scripted installs accept repeated `--capability`, `--upload-root`, and
-`--export-root` options.
-
-Authorize source-file downloads into the bookkeeping archive:
+Options for capabilities and roots are repeatable:
 
 ```sh
 ./target/debug/lemonaid install \
@@ -127,31 +102,18 @@ Authorize source-file downloads into the bookkeeping archive:
   --capability payroll.read \
   --capability files.download \
   --export-root /absolute/path/to/bookkeeping-archive \
-  --json
-```
-
-`files.download` requires at least one export root. The bridge accepts only an
-existing, user-owned, non-symlink directory at or below an approved root. It
-creates private files without replacing an existing destination.
-
-Enable bank statement preparation with one narrowly approved local directory:
-
-```sh
-./target/debug/lemonaid install \
-  --business-id 1234567-8 \
-  --capability profile.read \
-  --capability accounting.read \
-  --capability receipts.read \
-  --capability invoices.read \
-  --capability reports.read \
   --capability bank-statements.write \
   --upload-root /absolute/path/to/bank-statements \
   --json
 ```
 
-`bank-statements.write` requires at least one upload root. Upload roots are
-canonicalized and stored in the private config. A file outside those roots,
-including a symlink that resolves outside them, is rejected.
+`files.download` requires an export root. The bridge accepts only an existing,
+user-owned, non-symlink directory at or below an approved root. It creates
+private files without replacing an existing destination.
+
+`bank-statements.write` requires an upload root. Upload roots are canonicalized
+and stored in the private config. A file outside those roots, including a symlink
+that resolves outside them, is rejected.
 
 The installer reports the unpacked extension path. In Chrome:
 
@@ -167,17 +129,17 @@ The initial unpacked-extension load remains a manual Chrome step.
 
 ## Capabilities
 
-| Capability | Operations |
-| --- | --- |
-| `profile.read` | `profile.get` |
-| `accounting.read` | `accounting.status` |
-| `receipts.read` | `receipts.list`, `receipts.get` |
-| `invoices.read` | `invoices.list`, `invoices.inventory`, `invoices.get` |
-| `reports.read` | `reports.get` |
-| `documents.read` | `documents.list` |
-| `payroll.read` | `payroll.inventory`, `payroll.record.get` |
-| `files.download` | Combines with the relevant read capability for receipt, invoice, report, company document, and payroll file downloads |
-| `bank-statements.write` | `bank-statements.prepare` |
+| Capability              | Operations                                                                                                            |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `profile.read`          | `profile.get`                                                                                                         |
+| `accounting.read`       | `accounting.status`                                                                                                   |
+| `receipts.read`         | `receipts.list`, `receipts.get`                                                                                       |
+| `invoices.read`         | `invoices.list`, `invoices.inventory`, `invoices.get`                                                                 |
+| `reports.read`          | `reports.get`                                                                                                         |
+| `documents.read`        | `documents.list`                                                                                                      |
+| `payroll.read`          | `payroll.inventory`, `payroll.record.get`                                                                             |
+| `files.download`        | Combines with the relevant read capability for receipt, invoice, report, company document, and payroll file downloads |
+| `bank-statements.write` | `bank-statements.prepare`                                                                                             |
 
 `lemonaid capabilities` prints a human-readable status report of configured
 capabilities and allowed operations without contacting Lemonaid. Add `--json`
@@ -245,9 +207,9 @@ lemonaid payroll get --type file --id RECORD_ID
 `documents list` returns all company fiscal years, including years with no
 finalized document, plus financial-statement metadata and explicit availability
 flags. It returns signature and annual-meeting history when the portal permits
-those collection reads. A denied history collection is an empty list paired
-with an explicit `HistoryUnavailableReason`, so inaccessible provider history
-cannot be mistaken for a proven-empty company history. Payroll inventory uses a
+those collection reads. A denied history collection is an empty list paired with
+an explicit `HistoryUnavailableReason`, so inaccessible provider history cannot
+be mistaken for a proven-empty company history. Payroll inventory uses a
 short-lived company token supplied by Lemonaid. The token remains in the
 extension and never appears in CLI output.
 
@@ -274,9 +236,9 @@ drilldown. `--full-history-account` requests the portal's complete history for
 the selected account. Both flags may be repeated.
 
 A full-year report can omit an account whose ending balance is zero. Build a
-complete ledger by taking the union of accounts returned by every monthly
-slice, then requesting drilldowns for that union. The full-year report alone is
-not sufficient evidence for zero-ending accounts.
+complete ledger by taking the union of accounts returned by every monthly slice,
+then requesting drilldowns for that union. The full-year report alone is not
+sufficient evidence for zero-ending accounts.
 
 Lemonaid report callables store dates as six-digit `YYMMDD` integers. Receipt
 and invoice lists use month-specific portal search indexes. The CLI accepts
@@ -331,19 +293,18 @@ lemonaid payroll download \
   --output /absolute/path/to/bookkeeping-archive/documents
 ```
 
-PDF report types are `income`, `balance`, `general-ledger`,
-`official-income`, `official-balance`, `official-combined`, `gross-income`,
-and `combined`.
+PDF report types are `income`, `balance`, `general-ledger`, `official-income`,
+`official-balance`, `official-combined`, `gross-income`, and `combined`.
 
-The extension validates company ownership before every download. The native
-host receives bounded chunks in order, writes through a private temporary file,
+The extension validates company ownership before every download. The native host
+receives bounded chunks in order, writes through a private temporary file,
 verifies byte count and SHA-256, and publishes without overwriting a file. The
 result reports the final path, MIME type, size, and checksum.
 
-Financial statements and board minutes follow the portal's Finnish-only
-download behavior. Annual meeting minutes support Finnish and English. Payroll
-downloads accept only file IDs first observed in the current company inventory
-and use fixed paths on `https://secure.salaxy.com`.
+Financial statements and board minutes follow the portal's Finnish-only download
+behavior. Annual meeting minutes support Finnish and English. Payroll downloads
+accept only file IDs first observed in the current company inventory and use
+fixed paths on `https://secure.salaxy.com`.
 
 ## Incremental archive workflow
 
@@ -353,19 +314,19 @@ versions, checkpoints, reconciliation, and portable exports.
 
 Use one full baseline capture, then run this bounded refresh cycle:
 
-1. Save `doctor`, `profile`, `accounting status`, `documents list`, `invoices
-   inventory`, and `payroll inventory` as source evidence for the run.
+1. Save `doctor`, `profile`, `accounting status`, `documents list`,
+   `invoices inventory`, and `payroll inventory` as source evidence for the run.
 2. Refresh the current month and the previous month for receipts and invoices.
    Refresh any older month whose accounting status changed since the last
    checkpoint.
 3. Upsert portal records by stable source ID. Create a record version only when
    canonical JSON or the source update timestamp changes. Preserve a zero count
    for an empty module instead of omitting it.
-4. Download a source file only when its version or inventory entry is new.
-   Store files by SHA-256 and link duplicate content instead of overwriting it.
+4. Download a source file only when its version or inventory entry is new. Store
+   files by SHA-256 and link duplicate content instead of overwriting it.
 5. Refresh the current fiscal year's reports. For ledgers, union the accounts
-   from all affected monthly slices and request their drilldowns, including
-   full history where the portal exposes it.
+   from all affected monthly slices and request their drilldowns, including full
+   history where the portal exposes it.
 6. Reconcile category counts, first and last dates, fiscal-year boundaries,
    download inventories, and truncated flags before advancing the checkpoint.
 7. Regenerate portable exports and the integrity manifest from the committed
@@ -415,8 +376,7 @@ file input, inspect the visible form and bank-statement list before retrying.
 - Requests are HMAC signed, time bounded, nonce protected, and parsed into typed
   actions with unknown fields denied.
 - Only one request can run at a time.
-- The extension ID, native host origin, portal origin, portal version, and main
-  application script are pinned.
+- The extension ID, native host origin, and portal origin are pinned.
 - Access tokens remain inside the extension service worker and are never
   returned to the CLI.
 - Firebase ID and App Check tokens remain inside the extension service worker.
@@ -430,17 +390,3 @@ file input, inspect the visible form and bank-statement list before retrying.
 Lemonaid's Firestore schema and callable functions are private implementation
 details, not a published integration API. A portal update can require bridge
 maintenance even when the visible workflow looks unchanged.
-
-## Development checks
-
-```sh
-cargo fmt --all --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-targets
-bun run check:format
-bun run check:lint
-bun run check:types
-bun run test:extension
-bun run check:artifacts
-git diff --check
-```

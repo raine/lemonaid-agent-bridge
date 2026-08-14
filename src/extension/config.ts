@@ -9,8 +9,6 @@ interface LemonaidBridgeStaticConfig {
   nativeProtocolVersion: number;
   extensionVersion: string;
   extensionBuildId: string;
-  expectedPortalVersion: string;
-  expectedMainScript: string;
   maxResults: number;
   maxApiResponseBytes: number;
 }
@@ -28,8 +26,6 @@ _LEMONAID_AGENT_BRIDGE_STATIC_CONFIG = Object.freeze({
   nativeProtocolVersion: 2,
   extensionVersion: "0.1.0",
   extensionBuildId: "__LEMONAID_EXTENSION_BUILD_ID__",
-  expectedPortalVersion: "1.0.710",
-  expectedMainScript: "/main-AV6PP6NU.js",
   maxResults: 2000,
   maxApiResponseBytes: 16 * 1024 * 1024,
 });

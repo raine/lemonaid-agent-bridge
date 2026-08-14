@@ -17,8 +17,6 @@ const staticConfig: StaticBridgeConfig = {
   nativeProtocolVersion: 2,
   extensionVersion: "0.1.0",
   extensionBuildId: "a".repeat(64),
-  expectedPortalVersion: "1.0.710",
-  expectedMainScript: "/main-AV6PP6NU.js",
   maxResults: 2000,
   maxApiResponseBytes: 16 * 1024 * 1024,
 };

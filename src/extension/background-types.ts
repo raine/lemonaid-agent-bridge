@@ -9,8 +9,6 @@ export interface StaticBridgeConfig {
   nativeProtocolVersion: number;
   extensionVersion: string;
   extensionBuildId: string;
-  expectedPortalVersion: string;
-  expectedMainScript: string;
   maxResults: number;
   maxApiResponseBytes: number;
 }
