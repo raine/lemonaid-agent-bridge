@@ -59,13 +59,23 @@ The private config binds the bridge to one Finnish Business ID. Each request
 resolves the signed-in user's active customer and rejects it unless the customer
 document contains that exact Business ID.
 
-## Build
+## Install the CLI
 
-Requirements:
+Install the latest release with the installation script:
 
-- Rust 1.85 or later
-- Bun and the locked dependencies in `package.json`
-- Google Chrome with a signed-in Lemonaid session
+```sh
+curl -fsSL https://raw.githubusercontent.com/raine/lemonaid-agent-bridge/main/scripts/install | bash
+```
+
+Or install with Homebrew:
+
+```sh
+brew install raine/lemonaid-agent-bridge/lemonaid
+```
+
+Runtime requirements are macOS or Linux and Google Chrome with a signed-in
+Lemonaid session. Building from source also requires Rust 1.85 or later, Bun, and
+the locked dependencies in `package.json`:
 
 ```sh
 bun install --frozen-lockfile
@@ -73,7 +83,7 @@ bun run sync:artifacts
 cargo build --locked
 ```
 
-## Install
+## Configure
 
 Run `lemonaid install` in a terminal for interactive setup. Existing company,
 capabilities, and approved folders appear as defaults, so pressing Enter through
