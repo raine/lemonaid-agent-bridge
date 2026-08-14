@@ -177,6 +177,11 @@ company, file, and month in Chrome before clicking Save.
 - Bank statement preparation requires explicit confirmation and leaves Save to
   you.
 
+## Related project
+
+For companies using Holvi, see
+[Holvi Agent Bridge](https://github.com/raine/holvi-agent-bridge).
+
 ## Build from source
 
 Building requires Rust 1.85 or later, Bun, and the locked dependencies:
