@@ -82,6 +82,19 @@ cargo build --locked
 
 ## Install
 
+Run `lemonaid install` in a terminal for interactive setup. Existing company,
+capabilities, approved folders, and download-size limit appear as defaults, so
+pressing Enter through the prompts reinstalls the saved configuration.
+
+```sh
+lemonaid install
+```
+
+Interactive capability selection uses arrow keys to move, Space to toggle, and
+Enter to confirm. Folder prompts accept semicolon-separated paths. Press Enter
+to retain a remembered folder list or enter `-` to clear it.
+
+For scripts, supply the Business ID and at least one capability explicitly.
 Configure read access:
 
 ```sh
@@ -96,6 +109,10 @@ Configure read access:
   --capability payroll.read \
   --json
 ```
+
+Scripted installs accept repeated `--capability`, `--upload-root`, and
+`--export-root` options. Use `--max-download-bytes BYTES` to override the
+default per-download limit.
 
 Authorize source-file downloads into the bookkeeping archive:
 
