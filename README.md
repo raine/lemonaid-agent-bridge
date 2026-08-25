@@ -107,6 +107,7 @@ folders.
 
 | Task                      | Command                                                     |
 | ------------------------- | ----------------------------------------------------------- |
+| Bookkeeping archive sync  | `lemonaid sync --archive /absolute/archive/path`            |
 | Company profile           | `lemonaid profile`                                          |
 | Monthly accounting status | `lemonaid accounting status`                                |
 | Receipts                  | `lemonaid receipts list`, `get`, or `download`              |
@@ -127,6 +128,23 @@ inventory commands when reading individual records.
 
 Run `lemonaid --help` or `lemonaid <command> --help` for all commands, accepted
 values, and options.
+
+## Synchronize a bookkeeping archive
+
+An archive that implements Lemonaid sync contract version 1 can be refreshed in
+one command:
+
+```sh
+lemonaid sync --archive /absolute/path/to/archive
+```
+
+The command captures immutable evidence, verifies start and end controls,
+updates the archive in one SQLite transaction, publishes source evidence, and
+regenerates portable outputs. It uses only Lemonaid read and download actions.
+The archive must live below an approved export root and declare its sync scripts
+in `archive.json`.
+
+Use `--json` for a stable machine-readable result.
 
 ## Download files
 

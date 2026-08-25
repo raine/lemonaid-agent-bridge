@@ -1,32 +1,27 @@
 use std::fmt::Write as _;
-use std::fs;
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
-use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+use crate::bookkeeping_file::resolve_bookkeeping_file;
+use crate::capabilities::{EnabledActions, enabled_actions};
+use crate::client::{BridgeClient, sanitize_terminal_text};
+use crate::config::{BridgeConfig, SUPPORTED_CAPABILITIES, config_path, load_config};
+use crate::install::{HostRestartStatus, InstallOptions, InstallResult, install_bridge};
+use crate::protocol::{
+    Action, BankStatementPrepareParams, DocumentPdfParams, EmptyParams, HOST_BUILD_VERSION,
+    InvoiceAttachmentDownloadParams, InvoiceInventoryParams, InvoiceListParams,
+    InvoicePdfDownloadParams, NATIVE_PROTOCOL_VERSION, PayrollFileDownloadParams,
+    PayrollInventoryParams, PayrollRecordParams, ReceiptListParams, RecordDownloadParams,
+    RecordParams, ReportParams, ReportPdfParams, document_types, payroll_record_types,
+    report_pdf_types,
+};
+use crate::skill::{self, CodingAgentArg};
+use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use dialoguer::{Input, MultiSelect, theme::ColorfulTheme};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
-
-use crate::bookkeeping_file::resolve_bookkeeping_file;
-use crate::capabilities::{EnabledActions, enabled_actions};
-use crate::config::{BridgeConfig, SUPPORTED_CAPABILITIES, config_path, load_config, socket_path};
-use crate::filesystem::{has_mode_0600, is_owned_by_current_user, is_socket};
-use crate::install::{HostRestartStatus, InstallOptions, InstallResult, install_bridge};
-use crate::protocol::{
-    Action, BankStatementPrepareParams, DocumentPdfParams, EmptyParams, HOST_BUILD_VERSION,
-    InvoiceAttachmentDownloadParams, InvoiceInventoryParams, InvoiceListParams,
-    InvoicePdfDownloadParams, MAX_SOCKET_RESPONSE_BYTES, NATIVE_PROTOCOL_VERSION,
-    PayrollFileDownloadParams, PayrollInventoryParams, PayrollRecordParams, ReceiptListParams,
-    RecordDownloadParams, RecordParams, ReportParams, ReportPdfParams, document_types,
-    payroll_record_types, report_pdf_types, sign_request,
-};
-use crate::skill::{self, CodingAgentArg};
 
 const HELP_AFTER: &str = "Commands that contact Lemonaid require their configured capability. Bank statement preparation is a dry run unless --yes is present. The configured signed-in Lemonaid tab must remain open in Chrome.";
 
@@ -54,6 +49,8 @@ enum Command {
     Capabilities(OutputArgs),
     /// Verify the Chrome connection and Lemonaid session
     Doctor(OutputArgs),
+    /// Synchronize Lemonaid evidence into a local bookkeeping archive
+    Sync(crate::sync::SyncArgs),
     /// Read the active Lemonaid user and company profile
     Profile,
     /// Read monthly accounting status
@@ -583,7 +580,9 @@ pub async fn run() -> Result<()> {
             return Ok(());
         }
         Command::Doctor(args) => {
-            let result = request_host(&config.hmac_secret, Action::Doctor(EmptyParams {})).await?;
+            let result = BridgeClient::new(&config.hmac_secret)
+                .request(Action::Doctor(EmptyParams {}))
+                .await?;
             let doctor: DoctorResult = serde_json::from_value(result.clone())?;
             validate_doctor(&config.business_id, &config.capabilities, &doctor)?;
             if args.json {
@@ -593,6 +592,7 @@ pub async fn run() -> Result<()> {
             }
             return Ok(());
         }
+        Command::Sync(args) => return crate::sync::run(args, &config).await,
         _ => {}
     }
     let action = match command {
@@ -600,7 +600,8 @@ pub async fn run() -> Result<()> {
         | Command::Skill(_)
         | Command::ConfigPath
         | Command::Capabilities(_)
-        | Command::Doctor(_) => unreachable!(),
+        | Command::Doctor(_)
+        | Command::Sync(_) => unreachable!(),
         Command::Profile => Action::ProfileGet(EmptyParams {}),
         Command::Accounting { command } => match command {
             AccountingCommand::Status => Action::AccountingStatus(EmptyParams {}),
@@ -726,7 +727,11 @@ pub async fn run() -> Result<()> {
             }
         },
     };
-    print_json(&request_host(&config.hmac_secret, action).await?)
+    print_json(
+        &BridgeClient::new(&config.hmac_secret)
+            .request(action)
+            .await?,
+    )
 }
 
 fn parse_date(value: &str) -> std::result::Result<String, String> {
@@ -803,107 +808,6 @@ fn parse_payroll_record_type(value: &str) -> std::result::Result<String, String>
     } else {
         Err("unsupported payroll record type".into())
     }
-}
-
-async fn request_host(secret: &str, action: Action) -> Result<Value> {
-    let target = socket_path();
-    let metadata = match fs::symlink_metadata(&target) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            bail!("Open or reload the configured signed-in Lemonaid tab in Chrome.")
-        }
-        Err(error) => return Err(error.into()),
-    };
-    ensure!(
-        is_socket(&metadata) && has_mode_0600(&metadata) && is_owned_by_current_user(&metadata),
-        "The local bridge socket failed its ownership and permission checks."
-    );
-
-    let timeout = if action.download_output().is_some() {
-        Duration::from_secs(610)
-    } else {
-        Duration::from_secs(125)
-    };
-    let request = sign_request(secret, action)?;
-    tokio::time::timeout(timeout, async {
-        let mut socket = UnixStream::connect(&target).await.map_err(|error| {
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            ) {
-                anyhow::anyhow!("Open or reload the configured signed-in Lemonaid tab in Chrome.")
-            } else {
-                error.into()
-            }
-        })?;
-        let mut encoded = serde_json::to_vec(&request)?;
-        encoded.push(b'\n');
-        socket.write_all(&encoded).await?;
-        let response = read_host_response(&mut socket).await?;
-        ensure!(
-            response.get("ok") == Some(&Value::Bool(true)),
-            "{}",
-            sanitize_terminal_text(
-                response
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Lemonaid Agent Bridge request failed.")
-            )
-        );
-        Ok::<_, anyhow::Error>(response.get("data").cloned().unwrap_or(Value::Null))
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("Lemonaid Agent Bridge request timed out."))?
-}
-
-async fn read_host_response(stream: &mut UnixStream) -> Result<Value> {
-    let mut input = Vec::new();
-    loop {
-        let mut chunk = [0_u8; 8192];
-        let count = stream.read(&mut chunk).await?;
-        if count == 0 {
-            ensure!(
-                !input.is_empty(),
-                "Lemonaid Agent Bridge returned no response."
-            );
-            break;
-        }
-        input.extend_from_slice(&chunk[..count]);
-        if let Some(newline) = input.iter().position(|byte| *byte == b'\n') {
-            ensure!(
-                newline <= MAX_SOCKET_RESPONSE_BYTES,
-                "Lemonaid Agent Bridge response is too large."
-            );
-            input.truncate(newline);
-            break;
-        }
-        ensure!(
-            input.len() <= MAX_SOCKET_RESPONSE_BYTES,
-            "Lemonaid Agent Bridge response is too large."
-        );
-    }
-    serde_json::from_slice(&input).context("Lemonaid Agent Bridge returned invalid JSON.")
-}
-
-fn sanitize_terminal_text(text: &str) -> String {
-    text.chars()
-        .map(|character| {
-            if character.is_control()
-                || matches!(
-                    character,
-                    '\u{061c}'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}'
-                )
-            {
-                '\u{fffd}'
-            } else {
-                character
-            }
-        })
-        .collect()
 }
 
 fn validate_doctor(

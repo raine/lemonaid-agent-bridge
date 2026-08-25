@@ -1,6 +1,7 @@
 mod bookkeeping_file;
 mod capabilities;
 mod cli;
+mod client;
 mod config;
 #[cfg(test)]
 mod contract_tests;
@@ -9,6 +10,7 @@ mod host;
 mod install;
 mod protocol;
 mod skill;
+mod sync;
 
 use anyhow::Result;
 

@@ -67,26 +67,24 @@ Never derive a record ID. Use an exact ID returned by a list operation.
 
 ## Incremental archive refresh
 
-Use a full capture as the baseline. On each later run:
+Use the archive-owned synchronization contract through one command:
 
-1. Preserve profile, accounting status, company-document inventory, invoice
-   inventory, and payroll inventory as run evidence.
-2. Refresh the current and previous receipt and invoice months, plus any older
-   month whose accounting status changed.
-3. Version records by stable source ID and canonical content. Keep explicit zero
-   counts for empty modules.
-4. Download only new file versions, verify SHA-256, and link matching hashes
-   instead of replacing files.
-5. Refresh current-fiscal-year reports. Union account numbers from affected
-   monthly reports before requesting account drilldowns. A full-year report can
-   omit zero-ending accounts.
-6. Verify category counts, date boundaries, fiscal periods, inventories, and
-   truncation flags before advancing the archive checkpoint.
-7. Regenerate portable exports and the integrity manifest from the committed
-   archive state.
+```sh
+lemonaid sync --archive /absolute/path/to/archive --json
+```
 
-This refresh is read-only. Do not enable or invoke statement preparation as
-part of archive synchronization.
+The command preserves provider evidence, refreshes deterministic month scopes,
+versions records by stable ID and canonical content, verifies downloaded bytes,
+captures complete monthly ledger segments, applies one SQLite transaction, and
+regenerates archive outputs. Full-year reports are aggregate controls because
+they can omit zero-ending accounts.
+
+The archive must declare Lemonaid sync contract version 1 in `archive.json`, use
+schema version 10, and live below an approved export root. Treat a failed run as
+evidence requiring inspection. Do not edit its staging or failed workspace.
+
+Synchronization uses only read and download actions. Do not enable or invoke
+statement preparation as part of archive synchronization.
 
 ## Download workflow
 
