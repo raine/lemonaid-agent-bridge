@@ -1,0 +1,18 @@
+{
+  "archiveType": "provider-neutral-company-bookkeeping",
+  "schemaVersion": 1,
+  "company": {
+    "name": null,
+    "businessId": "CONFIGURED_AT_BOOTSTRAP"
+  },
+  "database": "bookkeeping.sqlite",
+  "syncContracts": {
+    "lemonaid": {
+      "version": 2,
+      "stateQuery": "system/queries/lemonaid-sync-state.sql",
+      "apply": "system/apply/lemonaid-run.sql",
+      "integrity": "system/queries/integrity.sql",
+      "publishOutputs": "system/publish-outputs.py"
+    }
+  }
+}

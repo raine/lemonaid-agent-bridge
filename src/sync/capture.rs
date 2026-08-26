@@ -44,13 +44,22 @@ pub fn validate_inventory(
         );
     }
     ensure!(
-        value.get("truncated").and_then(Value::as_bool) != Some(true),
-        "Lemonaid returned a truncated inventory."
+        value.get("truncated").and_then(Value::as_bool) == Some(false),
+        "Lemonaid inventory is truncated or has no completeness flag."
     );
-    Ok(value
+    let count = value
         .get("count")
         .and_then(Value::as_u64)
-        .unwrap_or_else(|| collection_count(value)) as usize)
+        .context("Lemonaid inventory has no count.")?;
+    let results = value
+        .get("results")
+        .and_then(Value::as_array)
+        .context("Lemonaid inventory has no results array.")?;
+    ensure!(
+        count == results.len() as u64,
+        "Lemonaid inventory count differs from its results array."
+    );
+    Ok(count as usize)
 }
 
 pub fn collection_count(value: &Value) -> u64 {
@@ -149,4 +158,34 @@ pub struct VerifiedDownload {
     pub byte_size: u64,
     pub media_type: String,
     pub magic_type: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn monthly_inventory_requires_complete_matching_results() {
+        let complete = json!({
+            "businessId":"1234567-8",
+            "category":"all",
+            "truncated":false,
+            "count":1,
+            "results":[{"id":"record-1"}]
+        });
+        assert_eq!(
+            validate_inventory(&complete, "1234567-8", Some("all")).unwrap(),
+            1
+        );
+
+        for key in ["truncated", "count", "results"] {
+            let mut incomplete = complete.clone();
+            incomplete.as_object_mut().unwrap().remove(key);
+            assert!(validate_inventory(&incomplete, "1234567-8", Some("all")).is_err());
+        }
+        let mut mismatched = complete;
+        mismatched["count"] = json!(2);
+        assert!(validate_inventory(&mismatched, "1234567-8", Some("all")).is_err());
+    }
 }

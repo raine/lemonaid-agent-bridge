@@ -131,20 +131,29 @@ values, and options.
 
 ## Synchronize a bookkeeping archive
 
-An archive that implements Lemonaid sync contract version 1 can be refreshed in
-one command:
+An existing empty directory or an archive that implements Lemonaid sync
+contract version 2 can be synchronized in one command:
 
 ```sh
+mkdir /absolute/path/to/archive
 lemonaid sync --archive /absolute/path/to/archive
 ```
 
-The command captures immutable evidence, verifies start and end controls,
-updates the archive in one SQLite transaction, publishes source evidence, and
-regenerates portable outputs. It uses only Lemonaid read and download actions.
-The archive must live below an approved export root and declare its sync scripts
-in `archive.json`.
+For an empty directory, the command verifies the live company identity before
+materializing an embedded provider-neutral archive. It captures the full
+available baseline and records exact checkpoints for later incremental runs.
+Existing archives own their schema version, contract scripts, and ledger
+replacement authorizations through `archive.json` and their state query.
 
-Use `--json` for a stable machine-readable result.
+Each catalog, calendar-month record, and fiscal-year ledger unit has immutable
+source evidence and one SQLite transaction. A failed unit lives in
+`sync/failed/` for inspection. A later invocation continues from successful
+checkpoints. The command publishes portable outputs after all selected units
+succeed and uses only Lemonaid read and download actions.
+
+The archive directory must exist below an approved export root. The command
+prints concise phase progress to standard error. Use `--json` for a stable
+machine-readable result on standard output.
 
 ## Download files
 

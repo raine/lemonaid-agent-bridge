@@ -1,3 +1,4 @@
+mod archive;
 mod bookkeeping_file;
 mod capabilities;
 mod cli;

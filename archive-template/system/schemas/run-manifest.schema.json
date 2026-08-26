@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:company-bookkeeping:run-manifest",
+  "title": "Bookkeeping synchronization run",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "runId",
+    "source",
+    "mode",
+    "status",
+    "startedAt",
+    "scopes"
+  ],
+  "properties": {
+    "runId": { "type": "string", "minLength": 1 },
+    "source": { "type": "string", "minLength": 1 },
+    "mode": {
+      "type": "string",
+      "enum": ["incremental", "full-audit", "baseline-import"]
+    },
+    "status": {
+      "type": "string",
+      "enum": ["staging", "complete", "failed", "blocked"]
+    },
+    "startedAt": { "type": "string", "format": "date-time" },
+    "completedAt": {
+      "type": ["string", "null"],
+      "format": "date-time"
+    },
+    "previousCompletedRun": { "type": ["string", "null"] },
+    "portalVersion": { "type": ["string", "null"] },
+    "companyBusinessId": { "type": ["string", "null"] },
+    "databaseRunId": { "type": ["integer", "null"], "minimum": 1 },
+    "error": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["kind", "message"],
+      "properties": {
+        "kind": { "type": "string", "minLength": 1 },
+        "message": { "type": "string", "minLength": 1 }
+      }
+    },
+    "scopes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key", "status"],
+        "properties": {
+          "key": { "type": "string", "minLength": 1 },
+          "status": {
+            "type": "string",
+            "enum": ["planned", "captured", "empty", "failed", "blocked"]
+          },
+          "recordCount": { "type": ["integer", "null"], "minimum": 0 },
+          "truncated": { "type": ["boolean", "null"] },
+          "evidencePath": { "type": ["string", "null"] },
+          "canonicalSha256": {
+            "type": ["string", "null"],
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "endCanonicalSha256": {
+            "type": ["string", "null"],
+            "pattern": "^[a-f0-9]{64}$"
+          }
+        }
+      }
+    }
+  }
+}
+

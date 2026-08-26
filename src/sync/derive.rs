@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
-use super::plan::{Account, ArchiveState};
+use super::plan::{Account, FiscalYear};
 
 const REPORT_SOURCE_URL: &str = "https://lemonaid.lemontree.fi/kirjanpidon-raportit";
 
@@ -168,8 +168,8 @@ pub struct LedgerRow {
     pub raw_json_path: String,
 }
 
-pub fn derive_ledger(months: &[MonthlyReports], state: &ArchiveState) -> Result<Ledger> {
-    let known = state
+pub fn derive_ledger(months: &[MonthlyReports], fiscal_year: &FiscalYear) -> Result<Ledger> {
+    let known = fiscal_year
         .accounts
         .iter()
         .map(|account| (account.number.clone(), account.clone()))
@@ -307,13 +307,72 @@ pub fn derive_ledger(months: &[MonthlyReports], state: &ArchiveState) -> Result<
             });
         }
     }
-    validate_findings(&rows, state)?;
+    validate_full_year_totals(months, &rows, fiscal_year)?;
     Ok(Ledger {
-        fiscal_year: state.fiscal_year.label.clone(),
+        fiscal_year: fiscal_year.label.clone(),
         accounts: account_map.into_values().collect(),
         segments,
         rows,
     })
+}
+
+fn validate_full_year_totals(
+    months: &[MonthlyReports],
+    rows: &[LedgerRow],
+    fiscal_year: &FiscalYear,
+) -> Result<()> {
+    let Some(first) = months.first() else {
+        return Ok(());
+    };
+    for (accounts, fallback) in [
+        (&first.income_accounts, first.income_fallback.as_ref()),
+        (&first.balance_accounts, first.balance_fallback.as_ref()),
+    ] {
+        let report_rows = fallback
+            .and_then(|report| report.pointer("/report/r"))
+            .and_then(Value::as_array)
+            .context("Full-year ledger control has no rows.")?;
+        for account in accounts {
+            let Some(account_row) = report_rows
+                .iter()
+                .find(|row| row.get("a").and_then(Value::as_str) == Some(account.as_str()))
+            else {
+                continue;
+            };
+            let expected = account_row
+                .get("d")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|row| {
+                    parse_report_row(row, &fiscal_year.starts_on, &fiscal_year.ends_on).transpose()
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let expected_debit = expected
+                .iter()
+                .map(|row| row.debit_cents.unwrap_or(0))
+                .sum::<i64>();
+            let expected_credit = expected
+                .iter()
+                .map(|row| row.credit_cents.unwrap_or(0))
+                .sum::<i64>();
+            let actual_debit = rows
+                .iter()
+                .filter(|row| row.account_number == *account)
+                .map(|row| row.debit_cents.unwrap_or(0))
+                .sum::<i64>();
+            let actual_credit = rows
+                .iter()
+                .filter(|row| row.account_number == *account)
+                .map(|row| row.credit_cents.unwrap_or(0))
+                .sum::<i64>();
+            ensure!(
+                actual_debit == expected_debit && actual_credit == expected_credit,
+                "Monthly ledger rows do not match the full-year account control for {account}."
+            );
+        }
+    }
+    Ok(())
 }
 
 fn parse_report_row(row: &Value, start: &str, end: &str) -> Result<Option<SegmentRow>> {
@@ -379,16 +438,82 @@ fn money(value: Option<&Value>, balance: bool) -> Result<Option<i64>> {
     if value.is_null() {
         return Ok(None);
     }
-    let amount = value.as_f64().context("Ledger amount is not numeric.")?;
-    ensure!(amount.is_finite(), "Ledger amount is not finite.");
-    let cents = amount * 100.0;
-    let rounded = cents.round();
-    let tolerance = if balance { 0.01 } else { 0.0001 };
+    let text = value
+        .as_number()
+        .context("Ledger amount is not numeric.")?
+        .to_string();
+    let (coefficient, scale) = decimal_coefficient(&text)?;
+    let absolute = coefficient.unsigned_abs() as i128;
+    let cents = if scale <= 2 {
+        absolute
+            .checked_mul(power_of_ten(2 - scale)?)
+            .context("Ledger amount exceeds supported range.")?
+    } else {
+        let divisor = power_of_ten(scale - 2)?;
+        let quotient = absolute / divisor;
+        let remainder = absolute % divisor;
+        quotient
+            .checked_add(i128::from(remainder * 2 >= divisor))
+            .context("Ledger amount exceeds supported range.")?
+    };
+    if scale > 2 {
+        let divisor = power_of_ten(scale - 2)?;
+        let rounded = cents
+            .checked_mul(divisor)
+            .context("Ledger amount exceeds supported range.")?;
+        let difference = (absolute - rounded).abs();
+        let precision = if balance { 4 } else { 6 };
+        let tolerance = if scale >= precision {
+            power_of_ten(scale - precision)?
+        } else {
+            0
+        };
+        ensure!(
+            difference <= tolerance,
+            "Ledger amount has unsupported precision: {text}"
+        );
+    }
+    let signed = if coefficient < 0 { -cents } else { cents };
+    Ok(Some(
+        i64::try_from(signed).context("Ledger amount exceeds supported range.")?,
+    ))
+}
+
+fn decimal_coefficient(value: &str) -> Result<(i128, u32)> {
+    let (mantissa, exponent) = if let Some((mantissa, exponent)) = value.split_once(['e', 'E']) {
+        (mantissa, exponent.parse::<i32>()?)
+    } else {
+        (value, 0)
+    };
+    let negative = mantissa.starts_with('-');
+    let mantissa = mantissa.trim_start_matches(['-', '+']);
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
     ensure!(
-        (cents - rounded).abs() <= tolerance,
-        "Ledger amount has unsupported precision: {amount}"
+        !whole.is_empty()
+            && whole.bytes().all(|byte| byte.is_ascii_digit())
+            && fraction.bytes().all(|byte| byte.is_ascii_digit()),
+        "Ledger amount is not numeric."
     );
-    Ok(Some(rounded as i64))
+    let digits = format!("{whole}{fraction}");
+    let mut coefficient = digits.parse::<i128>()?;
+    if negative {
+        coefficient = -coefficient;
+    }
+    let scale = i32::try_from(fraction.len())? - exponent;
+    if scale < 0 {
+        coefficient = coefficient
+            .checked_mul(power_of_ten(scale.unsigned_abs())?)
+            .context("Ledger amount exceeds supported range.")?;
+        Ok((coefficient, 0))
+    } else {
+        Ok((coefficient, u32::try_from(scale)?))
+    }
+}
+
+fn power_of_ten(exponent: u32) -> Result<i128> {
+    10_i128
+        .checked_pow(exponent)
+        .context("Ledger amount has unsupported precision.")
 }
 
 fn vat_basis_points(code: &str) -> Option<i64> {
@@ -427,50 +552,6 @@ fn validate_account_totals(account: &Value, rows: &[SegmentRow]) -> Result<()> {
             credit == expected,
             "Ledger account credit control does not match rows."
         );
-    }
-    Ok(())
-}
-
-fn validate_findings(rows: &[LedgerRow], state: &ArchiveState) -> Result<()> {
-    #[derive(Default)]
-    struct Totals {
-        date: Option<String>,
-        lines: usize,
-        debit: i64,
-        credit: i64,
-    }
-    let mut groups = BTreeMap::<String, Totals>::new();
-    for row in rows {
-        let group = groups.entry(row.voucher_number.clone()).or_default();
-        group.lines += 1;
-        group.debit += row.debit_cents.unwrap_or(0);
-        group.credit += row.credit_cents.unwrap_or(0);
-        if group
-            .date
-            .as_ref()
-            .is_none_or(|date| &row.transaction_date < date)
-        {
-            group.date = Some(row.transaction_date.clone());
-        }
-    }
-    for finding in &state.approved_finding_groups {
-        let group = groups.get(&finding.voucher_number).with_context(|| {
-            format!(
-                "Approved voucher group {} is absent.",
-                finding.voucher_number
-            )
-        })?;
-        if group.date != finding.voucher_date
-            || group.lines != finding.line_count
-            || group.debit != finding.debit_cents
-            || group.credit != finding.credit_cents
-            || group.debit - group.credit != finding.difference_cents
-        {
-            bail!(
-                "Approved voucher group {} differs from its audit finding.",
-                finding.voucher_number
-            );
-        }
     }
     Ok(())
 }

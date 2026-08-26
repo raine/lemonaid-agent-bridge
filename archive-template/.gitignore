@@ -1,0 +1,9 @@
+.lemonaid-bootstrap.json
+.lemonaid-sync.lock
+bookkeeping.sqlite
+bookkeeping.sqlite-*
+exports/
+objects/
+sources/
+sync/
+manifests/bookkeeping-*.sqlite
