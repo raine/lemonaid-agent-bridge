@@ -11,9 +11,12 @@ Save.
 
 - macOS on Apple Silicon or Linux on x86-64
 - Google Chrome
+- SQLite 3 with its command-line shell and JSON functions
+- Python 3 for archive output publishing
 - A signed-in `https://lemonaid.lemontree.fi` tab that stays open while the CLI
   accesses Lemonaid
 - The Finnish Business ID of the company you want to use
+- Enough local disk space for source documents, database snapshots, and backups
 
 ## Quick start
 
@@ -129,31 +132,126 @@ inventory commands when reading individual records.
 Run `lemonaid --help` or `lemonaid <command> --help` for all commands, accepted
 values, and options.
 
-## Synchronize a bookkeeping archive
+## Start and maintain a bookkeeping archive
 
-An existing empty directory or an archive that implements Lemonaid sync
-contract version 2 can be synchronized in one command:
+The same `lemonaid sync` command creates a provider-neutral archive, captures
+its full baseline, and performs later incremental refreshes.
+
+### 1. Prepare the bridge and archive directory
+
+During `lemonaid install`, enable these capabilities:
+
+- `profile.read`
+- `accounting.read`
+- `receipts.read`
+- `invoices.read`
+- `reports.read`
+- `documents.read`
+- `payroll.read`
+- `files.download`
+
+Approve a parent directory as an export root, then create an empty archive
+directory below it:
 
 ```sh
-mkdir /absolute/path/to/archive
-lemonaid sync --archive /absolute/path/to/archive
+mkdir -p /absolute/path/to/bookkeeping/company-archive
+lemonaid doctor
 ```
 
-For an empty directory, the command verifies the live company identity before
-materializing an embedded provider-neutral archive. It captures the full
-available baseline and records exact checkpoints for later incremental runs.
-Existing archives own their schema version, contract scripts, and ledger
+Confirm that `doctor` reports the intended company, an authenticated session,
+and every required capability. Keep the signed-in Lemonaid tab open during the
+sync.
+
+### 2. Capture the baseline
+
+```sh
+lemonaid sync \
+  --archive /absolute/path/to/bookkeeping/company-archive
+```
+
+The archive directory must exist, be empty or contain a compatible archive,
+and live below an approved export root. For an empty directory, the command
+verifies the live company identity before materializing its embedded archive
+template. It then captures the complete available catalog, calendar-month
+records, downloaded files, payroll inventory, and authorized fiscal-year
+ledger reports.
+
+A full baseline can take tens of minutes and use hundreds of megabytes,
+depending on company history and document volume. Concise progress is printed
+to standard error. Add `--json` when a script needs the stable result on
+standard output.
+
+### 3. Run incremental refreshes
+
+Use the same command again:
+
+```sh
+lemonaid sync \
+  --archive /absolute/path/to/bookkeeping/company-archive
+```
+
+Successful baseline completion is stored in the archive database. Later runs
+refresh recent or changed months, rotate through older months, update eligible
+ledger years, and avoid downloading unchanged file versions. Existing archives
+own their schema version, contract programs, completion state, and ledger
 replacement authorizations through `archive.json` and their state query.
 
-Each catalog, calendar-month record, and fiscal-year ledger unit has immutable
-source evidence and one SQLite transaction. A failed unit lives in
-`sync/failed/` for inspection. A later invocation continues from successful
-checkpoints. The command publishes portable outputs after all selected units
-succeed and uses only Lemonaid read and download actions.
+### What the command guarantees
 
-The archive directory must exist below an approved export root. The command
-prints concise phase progress to standard error. Use `--json` for a stable
-machine-readable result on standard output.
+Each catalog, month, and fiscal-year unit has immutable source evidence and one
+SQLite transaction. Checkpoints advance only after source controls and archive
+validation pass. The command reads and downloads from Lemonaid without changing
+provider state.
+
+Before database writes, the command uses SQLite's backup API to create and
+verify `manifests/bookkeeping-pre-sync.sqlite`. This protects the
+immediately preceding database state but is not a complete backup strategy. Do
+not copy a live SQLite file without its WAL state. Use SQLite `.backup` for
+additional database snapshots.
+
+A failed workspace is evidence and lives under `sync/failed/`. Do not edit it.
+Correct the connection, capability, provider, or archive-contract problem and
+run the same command again. The command resumes from successful checkpoints and
+recovers committed publications after interruption.
+
+### Archive contents
+
+A bootstrapped archive contains:
+
+- `archive.json` for company identity and sync contract declarations
+- `bookkeeping.sqlite` for normalized records and checkpoints
+- `sources/lemonaid/runs/` for immutable provider evidence
+- `objects/sha256/` for downloaded files stored by content hash
+- `sync/staging/` and `sync/failed/` for transaction workspaces
+- `exports/` for portable CSV and JSONL views
+- `manifests/` for the database snapshot, checksums, integrity report, and
+  pre-sync backup
+- `system/` for archive-owned schema, apply, state, integrity, and publishing
+  programs
+
+The generated `.gitignore` excludes the live database, source evidence,
+downloaded objects, workspaces, generated exports, and database snapshots. Git
+can track archive definitions and text manifests, but it is not a backup for
+the excluded bookkeeping data. Archive definitions and manifests contain
+company metadata, so any Git remote must be private and access-controlled.
+
+### Verify an archive
+
+Every successful sync runs the archive integrity gate and publishes outputs.
+The embedded generic archive can also be checked manually from its root:
+
+```sh
+sqlite3 bookkeeping.sqlite < system/queries/integrity.sql
+shasum -a 256 -c manifests/checksums.sha256       # macOS
+sha256sum -c manifests/checksums.sha256           # Linux
+```
+
+Run the checksum command for the operating system in use. The integrity command
+and checksum verification must succeed. A successful sync leaves
+`sync/staging/` empty.
+
+Inspect `manifests/integrity.json`, `exports/runs.csv`, and
+`exports/validations.csv` for a portable summary of captured state.
 
 ## Download files
 
@@ -191,7 +289,9 @@ company, file, and month in Chrome before clicking Save.
 | Chrome connection is unavailable | Open and reload the signed-in Lemonaid tab                 |
 | The wrong company is active      | Switch to the configured company and run `lemonaid doctor` |
 | A capability is missing          | Run `lemonaid install` and enable it                       |
+| An archive path is rejected      | Approve its parent as an export root with `lemonaid install` |
 | A download is rejected           | Use an existing directory under an approved export folder  |
+| A sync fails                     | Preserve and inspect `sync/failed/`, then rerun the command |
 | The extension does not connect   | Reload the unpacked extension and the Lemonaid tab         |
 
 ## Security summary
