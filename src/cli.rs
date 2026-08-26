@@ -1,5 +1,5 @@
 use std::fmt::Write as _;
-use std::io::{self, IsTerminal};
+use std::io::{self, BufRead, IsTerminal};
 use std::path::PathBuf;
 
 use crate::bookkeeping_file::resolve_bookkeeping_file;
@@ -19,7 +19,10 @@ use crate::skill::{self, CodingAgentArg};
 use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
 use clap::{Args, CommandFactory, Parser, Subcommand};
-use dialoguer::{Input, MultiSelect, theme::ColorfulTheme};
+use dialoguer::{
+    MultiSelect,
+    theme::{ColorfulTheme, Theme},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -147,13 +150,15 @@ impl TerminalInstallPrompts {
 
 impl InstallPrompts for TerminalInstallPrompts {
     fn required_text(&mut self, label: &str, default: Option<&str>) -> Result<String> {
-        let mut input = Input::<String>::with_theme(&self.theme).with_prompt(label);
-        if let Some(default) = default.filter(|value| !value.is_empty()) {
-            input = input.default(default.to_owned());
-        }
-        input
-            .interact_text()
-            .with_context(|| format!("Unable to read {label}."))
+        read_install_text(
+            &mut io::stdin().lock(),
+            &mut io::stderr().lock(),
+            label,
+            default,
+            false,
+            &self.theme,
+        )
+        .with_context(|| format!("Unable to read {label}."))
     }
 
     fn capabilities(&mut self, defaults: &[String]) -> Result<Vec<String>> {
@@ -186,21 +191,66 @@ impl InstallPrompts for TerminalInstallPrompts {
             .collect::<Vec<_>>()
             .join(";");
         loop {
-            let mut input = Input::<String>::with_theme(&self.theme)
-                .with_prompt(label)
-                .allow_empty(true);
-            if !rendered.is_empty() {
-                input = input.default(rendered.clone());
-            }
-            let value = input
-                .interact_text()
-                .with_context(|| format!("Unable to read {label}."))?;
+            let value = read_install_text(
+                &mut io::stdin().lock(),
+                &mut io::stderr().lock(),
+                label,
+                (!rendered.is_empty()).then_some(rendered.as_str()),
+                true,
+                &self.theme,
+            )
+            .with_context(|| format!("Unable to read {label}."))?;
             let paths = path_list(&value, defaults);
             if !required || !paths.is_empty() {
                 return Ok(paths);
             }
             eprintln!("At least one folder is required by the selected capabilities.");
         }
+    }
+}
+
+fn read_install_text(
+    input: &mut impl BufRead,
+    output: &mut impl io::Write,
+    label: &str,
+    default: Option<&str>,
+    allow_empty: bool,
+    theme: &dyn Theme,
+) -> io::Result<String> {
+    let default = default.filter(|value| !value.is_empty());
+    loop {
+        let mut prompt = String::new();
+        theme
+            .format_input_prompt(&mut prompt, label, default)
+            .expect("formatting a String cannot fail");
+        write!(output, "{prompt}")?;
+        output.flush()?;
+
+        let mut value = String::new();
+        if input.read_line(&mut value)? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "terminal input closed",
+            ));
+        }
+        value.truncate(value.trim_end_matches(['\r', '\n']).len());
+
+        if value.is_empty() {
+            if let Some(default) = default {
+                value = default.to_owned();
+            } else if !allow_empty {
+                write!(output, "\x1b[1A\r\x1b[2K")?;
+                continue;
+            }
+        }
+
+        let mut selection = String::new();
+        theme
+            .format_input_prompt_selection(&mut selection, label, &value)
+            .expect("formatting a String cannot fail");
+        writeln!(output, "\x1b[1A\r\x1b[2K{selection}")?;
+        output.flush()?;
+        return Ok(value);
     }
 }
 
@@ -1409,6 +1459,29 @@ mod tests {
         assert_eq!(options.export_roots, previous.export_roots);
         assert_eq!(options.extension_directory, previous.extension_directory);
         assert_eq!(prompts.capability_defaults, previous.capabilities);
+    }
+
+    #[test]
+    fn install_text_prompt_inserts_a_single_paste_once() {
+        let pasted = "/one;/two with spaces";
+        let mut input = io::Cursor::new(format!("{pasted}\n"));
+        let mut output = Vec::new();
+
+        let value = read_install_text(
+            &mut input,
+            &mut output,
+            "Folders",
+            None,
+            true,
+            &dialoguer::theme::SimpleTheme,
+        )
+        .unwrap();
+
+        assert_eq!(value, pasted);
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            format!("Folders: \x1b[1A\r\x1b[2KFolders: {pasted}\n")
+        );
     }
 
     #[test]

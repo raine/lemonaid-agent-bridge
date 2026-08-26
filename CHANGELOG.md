@@ -5,6 +5,7 @@ description: Release notes for Lemonaid Agent Bridge.
 
 ## Unreleased
 
+- Fix: Interactive `lemonaid install` prompts insert pasted text once.
 - Make the unpacked extension easy to select in Chrome, support a saved custom
   extension directory, and describe approved local folders in plain language.
 
