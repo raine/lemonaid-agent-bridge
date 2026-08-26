@@ -51,17 +51,24 @@ impl BookkeepingFile {
 }
 
 pub fn resolve_upload_root(root: &Path) -> Result<PathBuf> {
-    ensure!(root.is_absolute(), "Upload roots must be absolute paths.");
-    let resolved = fs::canonicalize(root)
-        .with_context(|| format!("Unable to resolve upload root: {}", root.display()))?;
+    ensure!(
+        root.is_absolute(),
+        "Approved bank-statement folders must use absolute paths."
+    );
+    let resolved = fs::canonicalize(root).with_context(|| {
+        format!(
+            "Unable to resolve bank-statement folder: {}",
+            root.display()
+        )
+    })?;
     let metadata = fs::metadata(&resolved)?;
     ensure!(
         metadata.is_dir(),
-        "Upload root must be a directory: {}",
+        "Approved bank-statement path must be a directory: {}",
         root.display()
     );
     fs::read_dir(&resolved)
-        .with_context(|| format!("Upload root must be readable: {}", root.display()))?;
+        .with_context(|| format!("Bank-statement folder must be readable: {}", root.display()))?;
     Ok(resolved)
 }
 
@@ -86,7 +93,7 @@ pub fn resolve_bookkeeping_file(
         .collect::<Result<Vec<_>>>()?;
     ensure!(
         roots.iter().any(|root| candidate.starts_with(root)),
-        "Bookkeeping file path is outside the approved upload folders."
+        "Bookkeeping file path is outside the approved bank-statement folders."
     );
     let mut file = File::open(&candidate).context("Bookkeeping file must be readable.")?;
     let metadata = file.metadata()?;

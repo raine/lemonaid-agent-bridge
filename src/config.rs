@@ -37,6 +37,8 @@ pub struct BridgeConfig {
     pub capabilities: Vec<String>,
     pub upload_roots: Vec<PathBuf>,
     pub export_roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub extension_directory: Option<PathBuf>,
     pub max_file_bytes: u64,
     pub max_download_bytes: u64,
     pub hmac_secret: String,
@@ -79,11 +81,11 @@ impl BridgeConfig {
             .any(|capability| capability == "bank-statements.write");
         ensure!(
             statement_writes != self.upload_roots.is_empty(),
-            "Bank statement writes require approved upload roots, and upload roots require bank-statements.write."
+            "Bank statement writes require approved statement folders, and those folders require bank-statements.write."
         );
         ensure!(
             self.upload_roots.iter().all(|root| root.is_absolute()),
-            "Upload roots must be absolute paths."
+            "Approved statement folders must use absolute paths."
         );
         let downloads = self
             .capabilities
@@ -91,11 +93,17 @@ impl BridgeConfig {
             .any(|capability| capability == "files.download");
         ensure!(
             downloads != self.export_roots.is_empty(),
-            "Downloads require approved export roots, and export roots require files.download."
+            "Downloads require approved download folders, and those folders require files.download."
         );
         ensure!(
             self.export_roots.iter().all(|root| root.is_absolute()),
-            "Export roots must be absolute paths."
+            "Approved download folders must use absolute paths."
+        );
+        ensure!(
+            self.extension_directory
+                .as_ref()
+                .is_none_or(|directory| directory.is_absolute()),
+            "The extension directory must use an absolute path."
         );
         ensure!(
             self.max_file_bytes == DEFAULT_MAX_FILE_BYTES && self.max_download_bytes > 0,
@@ -191,10 +199,21 @@ mod tests {
             capabilities: vec!["profile.read".into()],
             upload_roots: vec![],
             export_roots: vec![],
+            extension_directory: None,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             max_download_bytes: DEFAULT_MAX_DOWNLOAD_BYTES,
             hmac_secret: "a".repeat(64),
         }
+    }
+
+    #[test]
+    fn reads_configs_without_an_extension_directory() {
+        let value = serde_json::to_value(config()).unwrap();
+        let mut object = value.as_object().unwrap().clone();
+        object.remove("extensionDirectory");
+        let parsed: BridgeConfig =
+            serde_json::from_value(serde_json::Value::Object(object)).unwrap();
+        assert_eq!(parsed.extension_directory, None);
     }
 
     #[test]

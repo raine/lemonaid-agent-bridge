@@ -3,6 +3,11 @@ title: Changelog
 description: Release notes for Lemonaid Agent Bridge.
 ---
 
+## Unreleased
+
+- Make the unpacked extension easy to select in Chrome, support a saved custom
+  extension directory, and describe approved local folders in plain language.
+
 ## v0.1.1 (2026-08-26)
 
 - Create and maintain a bookkeeping archive with one `lemonaid sync` command,

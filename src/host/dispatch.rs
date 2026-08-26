@@ -73,6 +73,7 @@ mod tests {
             capabilities,
             upload_roots: vec![],
             export_roots: vec![],
+            extension_directory: None,
             max_file_bytes: DEFAULT_MAX_FILE_BYTES,
             max_download_bytes: DEFAULT_MAX_DOWNLOAD_BYTES,
             hmac_secret: "a".repeat(64),

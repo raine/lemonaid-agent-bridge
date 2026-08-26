@@ -26,21 +26,24 @@ pub fn has_mode_0600(metadata: &Metadata) -> bool {
 }
 
 pub fn resolve_export_root(path: &Path) -> Result<PathBuf> {
-    ensure!(path.is_absolute(), "Export root must be absolute.");
+    ensure!(
+        path.is_absolute(),
+        "Approved download folder must use an absolute path."
+    );
     let metadata = std::fs::symlink_metadata(path)
-        .with_context(|| format!("Unable to inspect export root: {}", path.display()))?;
+        .with_context(|| format!("Unable to inspect download folder: {}", path.display()))?;
     ensure!(
         metadata.file_type().is_dir() && !metadata.file_type().is_symlink(),
-        "Export root must be an existing directory, not a symlink."
+        "Approved download folder must be an existing directory, not a symlink."
     );
     ensure!(
         is_owned_by_current_user(&metadata),
-        "Export root must be owned by the current user."
+        "Approved download folder must be owned by the current user."
     );
     let canonical = path.canonicalize()?;
     ensure!(
         canonical.parent().is_some() && canonical != Path::new("/"),
-        "Export root is too broad."
+        "Approved download folder is too broad."
     );
     Ok(canonical)
 }
@@ -53,7 +56,7 @@ pub fn resolve_export_directory(path: &Path, roots: &[PathBuf]) -> Result<PathBu
         .collect::<Result<Vec<_>>>()?;
     ensure!(
         roots.iter().any(|root| directory.starts_with(root)),
-        "Output directory is outside approved export roots."
+        "Output directory is outside the approved download folders."
     );
     Ok(directory)
 }

@@ -11,9 +11,10 @@ Confirm the bridge is connected to the company declared in `archive.json`:
 lemonaid doctor
 ```
 
-The archive must live below an export root approved by `lemonaid install`. A
-full sync requires the profile, accounting, receipt, invoice, report, document,
-payroll, and file-download capabilities.
+The archive must live inside a download and archive folder approved by
+`lemonaid install`. This means the bridge may write within that folder and its
+subdirectories. A full sync requires the profile, accounting, receipt, invoice,
+report, document, payroll, and file-download capabilities.
 
 Run the sync:
 

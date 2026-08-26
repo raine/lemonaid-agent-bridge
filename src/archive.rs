@@ -40,7 +40,7 @@ pub fn validate_root(path: &Path, config: &BridgeConfig) -> Result<PathBuf> {
     });
     ensure!(
         approved,
-        "The archive must live below an approved export root."
+        "The archive must live inside an approved download and archive folder."
     );
     Ok(root)
 }

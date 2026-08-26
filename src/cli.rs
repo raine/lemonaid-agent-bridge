@@ -105,12 +105,23 @@ struct InstallArgs {
     /// Enable a capability (repeatable)
     #[arg(long = "capability")]
     capabilities: Vec<String>,
-    /// Allow upload files below this directory (repeatable)
-    #[arg(long = "upload-root")]
+    /// Approve a folder containing bank statements (repeatable)
+    #[arg(
+        long = "statement-folder",
+        visible_alias = "upload-root",
+        value_name = "DIRECTORY"
+    )]
     upload_roots: Vec<PathBuf>,
-    /// Allow downloads into this directory or its children (repeatable)
-    #[arg(long = "export-root")]
+    /// Approve a folder for downloads and archives (repeatable)
+    #[arg(
+        long = "download-folder",
+        visible_alias = "export-root",
+        value_name = "DIRECTORY"
+    )]
     export_roots: Vec<PathBuf>,
+    /// Install unpacked Chrome extension files in this directory
+    #[arg(long, value_name = "DIRECTORY")]
+    extension_directory: Option<PathBuf>,
     /// Print machine-readable JSON
     #[arg(long)]
     json: bool,
@@ -230,7 +241,7 @@ fn interactive_install_options<P: InstallPrompts>(
     };
     let upload_roots = if args.upload_roots.is_empty() {
         prompts.paths(
-            "Upload roots separated by semicolons (- clears)",
+            "Approved bank-statement folders, separated by semicolons (- clears)",
             previous.map_or(&[], |config| config.upload_roots.as_slice()),
             capabilities
                 .iter()
@@ -241,18 +252,22 @@ fn interactive_install_options<P: InstallPrompts>(
     };
     let export_roots = if args.export_roots.is_empty() {
         prompts.paths(
-            "Export roots separated by semicolons (- clears)",
+            "Approved download and archive folders, separated by semicolons (- clears)",
             previous.map_or(&[], |config| config.export_roots.as_slice()),
             capabilities.iter().any(|value| value == "files.download"),
         )?
     } else {
         args.export_roots
     };
+    let extension_directory = args
+        .extension_directory
+        .or_else(|| previous.and_then(|config| config.extension_directory.as_ref().cloned()));
     Ok(InstallOptions {
         business_id,
         capabilities,
         upload_roots,
         export_roots,
+        extension_directory,
     })
 }
 
@@ -266,6 +281,7 @@ fn install_options(args: InstallArgs) -> Result<(InstallOptions, bool)> {
                 capabilities: args.capabilities,
                 upload_roots: args.upload_roots,
                 export_roots: args.export_roots,
+                extension_directory: args.extension_directory,
             },
             json_output,
         ));
@@ -367,7 +383,7 @@ struct InvoiceDownloadArgs {
     id: String,
     #[arg(long)]
     version: String,
-    /// Existing directory below an approved export root
+    /// Existing directory inside an approved download folder
     #[arg(long, value_name = "DIRECTORY")]
     output: PathBuf,
 }
@@ -380,7 +396,7 @@ struct InvoiceAttachmentDownloadArgs {
     version: String,
     #[arg(long)]
     attachment: String,
-    /// Existing directory below an approved export root
+    /// Existing directory inside an approved download folder
     #[arg(long, value_name = "DIRECTORY")]
     output: PathBuf,
 }
@@ -395,7 +411,7 @@ struct RecordArgs {
 struct RecordDownloadArgs {
     #[arg(long)]
     id: String,
-    /// Existing directory below an approved export root
+    /// Existing directory inside an approved download folder
     #[arg(long, value_name = "DIRECTORY")]
     output: PathBuf,
 }
@@ -424,7 +440,7 @@ struct DocumentDownloadArgs {
     document_type: String,
     #[arg(long, default_value = "fi", value_parser = ["fi", "en"])]
     language: String,
-    /// Existing directory below an approved export root
+    /// Existing directory inside an approved download folder
     #[arg(long, value_name = "DIRECTORY")]
     output: PathBuf,
 }
@@ -457,7 +473,7 @@ struct PayrollRecordArgs {
 struct PayrollDownloadArgs {
     #[arg(long)]
     id: String,
-    /// Existing directory below an approved export root
+    /// Existing directory inside an approved download folder
     #[arg(long, value_name = "DIRECTORY")]
     output: PathBuf,
 }
@@ -505,7 +521,7 @@ struct ReportDownloadArgs {
     to: String,
     #[arg(long, default_value = "fi", value_parser = ["fi", "en"])]
     language: String,
-    /// Existing directory below an approved export root
+    /// Existing directory inside an approved download folder
     #[arg(long, value_name = "DIRECTORY")]
     output: PathBuf,
 }
@@ -1034,13 +1050,26 @@ fn format_install(result: &InstallResult, renderer: ReportRenderer) -> String {
         ],
     );
     renderer.write_heading(&mut output, "Next steps");
+    let macos_folder_step =
+        "On macOS, press Command-Shift-G in the folder dialog to paste a path that is not shown.";
+    let standard_steps = [
+        "In chrome://extensions, load or reload the unpacked extension from the extension files directory shown above.",
+        "Open or reload the configured Lemonaid tab.",
+        "Run lemonaid doctor.",
+    ];
+    let macos_steps = [
+        standard_steps[0],
+        macos_folder_step,
+        standard_steps[1],
+        standard_steps[2],
+    ];
     renderer.write_steps(
         &mut output,
-        &[
-            "In chrome://extensions, load or reload the unpacked extension.",
-            "Open or reload the configured Lemonaid tab.",
-            "Run lemonaid doctor.",
-        ],
+        if cfg!(target_os = "macos") {
+            &macos_steps
+        } else {
+            &standard_steps
+        },
     );
     output
 }
@@ -1285,6 +1314,43 @@ mod tests {
         };
         assert!(args.business_id.is_none());
         assert!(args.capabilities.is_empty());
+        assert!(args.extension_directory.is_none());
+
+        let cli = Cli::try_parse_from([
+            "lemonaid",
+            "install",
+            "--download-folder",
+            "/downloads",
+            "--statement-folder",
+            "/statements",
+            "--extension-directory",
+            "/visible/extension",
+        ])
+        .unwrap();
+        let Some(Command::Install(args)) = cli.command else {
+            panic!()
+        };
+        assert_eq!(args.export_roots, [PathBuf::from("/downloads")]);
+        assert_eq!(args.upload_roots, [PathBuf::from("/statements")]);
+        assert_eq!(
+            args.extension_directory,
+            Some(PathBuf::from("/visible/extension"))
+        );
+
+        let cli = Cli::try_parse_from([
+            "lemonaid",
+            "install",
+            "--export-root",
+            "/legacy-downloads",
+            "--upload-root",
+            "/legacy-statements",
+        ])
+        .unwrap();
+        let Some(Command::Install(args)) = cli.command else {
+            panic!()
+        };
+        assert_eq!(args.export_roots, [PathBuf::from("/legacy-downloads")]);
+        assert_eq!(args.upload_roots, [PathBuf::from("/legacy-statements")]);
     }
 
     #[derive(Default)]
@@ -1320,6 +1386,7 @@ mod tests {
             capabilities: vec!["profile.read".to_owned(), "files.download".to_owned()],
             upload_roots: vec![PathBuf::from("/uploads")],
             export_roots: vec![PathBuf::from("/exports")],
+            extension_directory: Some(PathBuf::from("/visible/extension")),
             max_file_bytes: 25 * 1024 * 1024,
             max_download_bytes: 512 * 1024 * 1024,
             hmac_secret: "a".repeat(64),
@@ -1329,6 +1396,7 @@ mod tests {
             capabilities: Vec::new(),
             upload_roots: Vec::new(),
             export_roots: Vec::new(),
+            extension_directory: None,
             json: false,
         };
         let mut prompts = RememberingPrompts::default();
@@ -1339,6 +1407,7 @@ mod tests {
         assert_eq!(options.capabilities, previous.capabilities);
         assert_eq!(options.upload_roots, previous.upload_roots);
         assert_eq!(options.export_roots, previous.export_roots);
+        assert_eq!(options.extension_directory, previous.extension_directory);
         assert_eq!(prompts.capability_defaults, previous.capabilities);
     }
 
@@ -1480,7 +1549,12 @@ mod tests {
         assert!(output.contains("/support/config.json"));
         assert!(output.contains("  .. extension id     extension-id\n"));
         assert!(output.contains("Next steps\n----------\n"));
-        assert!(output.ends_with("  3. Run lemonaid doctor.\n"));
+        if cfg!(target_os = "macos") {
+            assert!(output.contains("Command-Shift-G"));
+            assert!(output.ends_with("  4. Run lemonaid doctor.\n"));
+        } else {
+            assert!(output.ends_with("  3. Run lemonaid doctor.\n"));
+        }
         assert!(!output.contains("\x1b["));
     }
 

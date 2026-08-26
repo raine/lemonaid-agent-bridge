@@ -45,6 +45,7 @@ pub struct InstallOptions {
     pub capabilities: Vec<String>,
     pub upload_roots: Vec<PathBuf>,
     pub export_roots: Vec<PathBuf>,
+    pub extension_directory: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -98,7 +99,17 @@ pub fn install_bridge(options: InstallOptions) -> Result<InstallResult> {
     let support_directory = config_path
         .parent()
         .context("Config path has no parent directory.")?;
-    let extension_path = support_directory.join("extension");
+    let legacy_extension_directory = support_directory.join("extension");
+    let requested_extension_directory = match options.extension_directory {
+        Some(directory) => directory,
+        None => match reusable_extension_directory(&config_path) {
+            Some(directory) => directory,
+            None if is_managed_extension_directory(&legacy_extension_directory) => {
+                legacy_extension_directory
+            }
+            None => default_extension_directory()?,
+        },
+    };
     let manifest_directory = chrome_manifest_directory()?;
     let native_host_manifest = manifest_directory.join(format!("{HOST_NAME}.json"));
     let executable = env::current_exe()
@@ -108,8 +119,7 @@ pub fn install_bridge(options: InstallOptions) -> Result<InstallResult> {
 
     fs::create_dir_all(support_directory)?;
     fs::set_permissions(support_directory, fs::Permissions::from_mode(0o700))?;
-    fs::create_dir_all(&extension_path)?;
-    fs::set_permissions(&extension_path, fs::Permissions::from_mode(0o700))?;
+    let extension_path = prepare_extension_directory(&requested_extension_directory)?;
     let extension_build_id = extension_build_id();
     for (name, contents) in EXTENSION_FILES {
         let rendered = render_extension_file(name, contents, &extension_build_id)?;
@@ -122,6 +132,7 @@ pub fn install_bridge(options: InstallOptions) -> Result<InstallResult> {
         capabilities,
         upload_roots,
         export_roots,
+        extension_directory: Some(extension_path.clone()),
         max_file_bytes: DEFAULT_MAX_FILE_BYTES,
         max_download_bytes: DEFAULT_MAX_DOWNLOAD_BYTES,
         hmac_secret: reusable_secret(&config_path).unwrap_or_else(random_secret),
@@ -151,6 +162,82 @@ pub fn install_bridge(options: InstallOptions) -> Result<InstallResult> {
         native_host_manifest,
         host_restart,
     })
+}
+
+fn default_extension_directory() -> Result<PathBuf> {
+    let home = dirs::home_dir().context("The current user has no home directory.")?;
+    if cfg!(target_os = "macos") {
+        Ok(home.join("Applications/Lemonaid Agent Bridge Extension"))
+    } else if cfg!(target_os = "linux") {
+        Ok(home.join("lemonaid-agent-bridge-extension"))
+    } else {
+        bail!("Lemonaid Agent Bridge supports macOS and Linux.")
+    }
+}
+
+fn prepare_extension_directory(path: &Path) -> Result<PathBuf> {
+    ensure!(
+        path.is_absolute(),
+        "The extension directory must use an absolute path."
+    );
+    if path.exists() {
+        let empty = fs::read_dir(path)
+            .with_context(|| format!("Unable to read extension directory: {}", path.display()))?
+            .next()
+            .is_none();
+        ensure!(
+            empty || is_managed_extension_directory(path),
+            "The extension directory contains unrelated files. Choose an empty directory."
+        );
+    }
+    fs::create_dir_all(path)
+        .with_context(|| format!("Unable to create extension directory: {}", path.display()))?;
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("Unable to inspect extension directory: {}", path.display()))?;
+    ensure!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "The extension directory must be a directory, not a symlink."
+    );
+    ensure!(
+        is_owned_by_current_user(&metadata),
+        "The extension directory must be owned by the current user."
+    );
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    path.canonicalize()
+        .context("Unable to resolve the extension directory.")
+}
+
+fn is_managed_extension_directory(path: &Path) -> bool {
+    let Ok(actual) = fs::read(path.join("manifest.json")) else {
+        return false;
+    };
+    let Ok(actual): Result<serde_json::Value, _> = serde_json::from_slice(&actual) else {
+        return false;
+    };
+    let expected = EXTENSION_FILES
+        .iter()
+        .find(|(name, _)| *name == "manifest.json")
+        .and_then(|(_, contents)| serde_json::from_slice::<serde_json::Value>(contents).ok());
+    let recognized_manifest = expected.is_some_and(|expected| {
+        actual.get("name") == expected.get("name") && actual.get("key") == expected.get("key")
+    });
+    let recognized_files = fs::read_dir(path).is_ok_and(|entries| {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let name = entry.file_name();
+            if name != ".DS_Store"
+                && !EXTENSION_FILES
+                    .iter()
+                    .any(|(expected, _)| name == *expected)
+            {
+                return false;
+            }
+        }
+        true
+    });
+    recognized_manifest && recognized_files
 }
 
 fn chrome_manifest_directory() -> Result<PathBuf> {
@@ -218,6 +305,12 @@ fn restart_active_host_at(config_path: &Path, target: &Path) -> HostRestartStatu
     } else {
         HostRestartStatus::ManualRequired
     }
+}
+
+fn reusable_extension_directory(path: &Path) -> Option<PathBuf> {
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let directory = PathBuf::from(value.get("extensionDirectory")?.as_str()?);
+    directory.is_absolute().then_some(directory)
 }
 
 fn reusable_secret(path: &Path) -> Option<String> {
@@ -369,6 +462,53 @@ mod tests {
         let rendered = String::from_utf8(rendered).unwrap();
         assert!(rendered.contains(&build_id));
         assert!(!rendered.contains(COMPILED_EXTENSION_BUILD_ID_PLACEHOLDER));
+    }
+
+    #[test]
+    fn prepares_only_empty_or_managed_extension_directories() {
+        let temporary = tempdir().unwrap();
+        let empty = temporary.path().join("extension");
+        let prepared = prepare_extension_directory(&empty).unwrap();
+        assert_eq!(prepared, empty.canonicalize().unwrap());
+
+        let manifest = EXTENSION_FILES
+            .iter()
+            .find(|(name, _)| *name == "manifest.json")
+            .unwrap()
+            .1;
+        fs::write(empty.join("manifest.json"), manifest).unwrap();
+        fs::write(empty.join(".DS_Store"), b"").unwrap();
+        assert!(is_managed_extension_directory(&empty));
+        assert!(prepare_extension_directory(&empty).is_ok());
+
+        fs::write(empty.join("unrelated.txt"), b"unrelated").unwrap();
+        assert!(!is_managed_extension_directory(&empty));
+        assert!(prepare_extension_directory(&empty).is_err());
+    }
+
+    #[test]
+    fn reads_a_saved_absolute_extension_directory() {
+        let temporary = tempdir().unwrap();
+        let config = temporary.path().join("config.json");
+        fs::write(&config, br#"{"extensionDirectory":"/visible/extension"}"#).unwrap();
+        assert_eq!(
+            reusable_extension_directory(&config),
+            Some(PathBuf::from("/visible/extension"))
+        );
+
+        fs::write(&config, br#"{"extensionDirectory":"relative"}"#).unwrap();
+        assert_eq!(reusable_extension_directory(&config), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_default_extension_directory_is_visible() {
+        assert_eq!(
+            default_extension_directory().unwrap(),
+            dirs::home_dir()
+                .unwrap()
+                .join("Applications/Lemonaid Agent Bridge Extension")
+        );
     }
 
     #[test]

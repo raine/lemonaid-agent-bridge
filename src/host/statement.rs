@@ -84,6 +84,7 @@ mod tests {
             capabilities: vec!["bank-statements.write".into()],
             upload_roots: vec![approved],
             export_roots: vec![],
+            extension_directory: None,
             max_file_bytes: original.len() as u64,
             max_download_bytes: 1024 * 1024,
             hmac_secret: "a".repeat(64),

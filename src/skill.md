@@ -24,7 +24,7 @@ through its existing signed-in Chrome session. Authentication stays in Chrome.
 - `documents.read` permits fiscal-year document inventories.
 - `payroll.read` permits company-scoped payroll inventories and record reads.
 - `files.download` combines with the relevant read capability to write
-  checksum-verified source files into approved export roots.
+  checksum-verified source files into approved download folders.
 
 Dates use inclusive `YYYY-MM-DD` ranges:
 
@@ -79,9 +79,10 @@ captures complete monthly ledger segments, applies one SQLite transaction, and
 regenerates archive outputs. Full-year reports are aggregate controls because
 they can omit zero-ending accounts.
 
-The archive must declare Lemonaid sync contract version 1 in `archive.json`, use
-schema version 10, and live below an approved export root. Treat a failed run as
-evidence requiring inspection. Do not edit its staging or failed workspace.
+The archive must declare Lemonaid sync contract version 2 in `archive.json` and
+live inside an approved download folder. The archive owns its schema version
+and contract programs. Treat a failed run as evidence requiring inspection. Do
+not edit its staging or failed workspace.
 
 Synchronization uses only read and download actions. Do not enable or invoke
 statement preparation as part of archive synchronization.
@@ -89,8 +90,8 @@ statement preparation as part of archive synchronization.
 ## Download workflow
 
 Use downloads only when `files.download` and the relevant domain read
-capability are enabled. The output must be an existing directory under an
-approved export root.
+capability are enabled. The output must be an existing directory inside an
+approved download folder.
 
 ```sh
 lemonaid receipts download --id RECORD_ID --output /approved/archive/documents
@@ -153,8 +154,9 @@ bank-statement list first.
 ## Installation workflow
 
 Run installation only when the user asks to configure or reconfigure the bridge.
-Show the proposed Business ID, capabilities, upload roots, and export roots
-before applying them. For a user-driven terminal setup, `lemonaid install` opens
+Show the proposed Business ID, capabilities, approved bank-statement folders,
+approved download folders, and extension directory before applying them. For a
+user-driven terminal setup, `lemonaid install` opens
 interactive prompts and uses the existing private configuration as defaults:
 
 ```sh
@@ -174,28 +176,39 @@ lemonaid install \
   --capability documents.read \
   --capability payroll.read \
   --capability files.download \
-  --export-root /absolute/path/to/bookkeeping-archive
+  --download-folder /absolute/path/to/bookkeeping-archive \
+  --extension-directory /absolute/path/to/extension
 ```
 
-- Repeat `--capability`, `--upload-root`, and `--export-root` for each approved
-  value in scripted installs.
-- Interactive installation remembers the Business ID, capabilities, and folder
-  roots. Arrow keys move through capabilities, Space toggles them, and Enter
-  confirms. Empty text answers keep remembered values, while `-` clears a folder
-  list.
-- `files.download` requires at least one export root.
+- Repeat `--capability`, `--statement-folder`, and `--download-folder` for each
+  approved value in scripted installs.
+- Interactive installation remembers the Business ID, capabilities, approved
+  folders, and extension directory. Arrow keys move through capabilities, Space
+  toggles them, and Enter confirms. Empty text answers keep remembered values,
+  while `-` clears an approved folder list.
+- `files.download` requires at least one approved download folder.
+- Existing `--upload-root` and `--export-root` scripts remain accepted as
+  aliases.
 
-Statement writes require a dedicated capability and approved root:
+Statement writes require a dedicated capability and approved folder:
 
 ```sh
 lemonaid install \
   --business-id 1234567-8 \
   --capability bank-statements.write \
-  --upload-root /absolute/path/to/bank-statements
+  --statement-folder /absolute/path/to/bank-statements
 ```
 
-Load the unpacked extension once and reload the signed-in Lemonaid tab. Later
-installs detect extension build changes and reconnect open Lemonaid tabs.
+Fresh installations place extension files in
+`~/Applications/Lemonaid Agent Bridge Extension` on macOS and
+`~/lemonaid-agent-bridge-extension` on Linux. The selected directory is saved.
+Existing installations retain their established path unless
+`--extension-directory` is supplied.
+
+Load the unpacked extension once and reload the signed-in Lemonaid tab. On
+macOS, Command-Shift-G opens direct path entry in Chrome's folder dialog when a
+retained directory below `~/Library` is hidden. Later installs detect extension
+build changes and reconnect open Lemonaid tabs.
 
 ## Security and error handling
 
@@ -203,10 +216,11 @@ installs detect extension build changes and reconnect open Lemonaid tabs.
   credential.
 - A missing capability is a hard boundary. Request configuration from the user
   instead of using another access path.
-- Upload roots authorize local files flowing into Lemonaid. They do not grant
-  access to sibling directories.
-- Export roots authorize downloaded files flowing into the local archive. They
-  do not authorize portal mutations or replacement of existing files.
+- Approved bank-statement folders authorize local files flowing into Lemonaid.
+  They do not grant access to sibling directories.
+- Approved download folders authorize downloaded files flowing into the local
+  archive. They do not authorize portal mutations or replacement of existing
+  files.
 - Capability, path, ownership, checksum, duplicate, timeout, and company-scope
   errors are integrity checks. Surface the error and correct the stated input or
   environment.

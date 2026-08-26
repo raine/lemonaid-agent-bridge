@@ -41,6 +41,7 @@ impl HostProcess {
             capabilities: vec!["profile.read".into()],
             upload_roots: vec![],
             export_roots: vec![],
+            extension_directory: None,
             max_file_bytes: 25 * 1024 * 1024,
             max_download_bytes: 1024 * 1024 * 1024,
             hmac_secret: SECRET.into(),

@@ -40,8 +40,26 @@ curl -fsSL https://raw.githubusercontent.com/raine/lemonaid-agent-bridge/main/sc
 lemonaid install
 ```
 
-Choose the company, capabilities, and approved folders. A later install uses the
-saved configuration as its defaults.
+Choose the company, capabilities, and approved folders. An approved download
+folder is a directory where the bridge may create archives and downloaded
+files, including any subdirectories. An approved bank-statement folder limits
+which local PDFs may be prepared for upload. A later install uses the saved
+configuration as its defaults.
+
+New installations place the unpacked extension in a visible, user-owned
+folder:
+
+- macOS: `~/Applications/Lemonaid Agent Bridge Extension`
+- Linux: `~/lemonaid-agent-bridge-extension`
+
+Choose another dedicated directory with:
+
+```sh
+lemonaid install --extension-directory /absolute/path/to/extension
+```
+
+The selected path is saved for later upgrades. Existing installations keep
+their established extension directory unless this option is supplied.
 
 ### 3. Load the Chrome extension
 
@@ -51,6 +69,10 @@ The installer prints the unpacked extension directory. Load it once in Chrome:
 2. Enable Developer mode.
 3. Select **Load unpacked** and choose the printed extension directory.
 4. Reload the signed-in Lemonaid tab.
+
+On macOS, press Command-Shift-G in Chrome's folder dialog and paste the printed
+path if the directory is not shown. This is useful for existing installations
+that retain an extension directory below `~/Library`.
 
 ### 4. Verify the connection
 
@@ -93,8 +115,8 @@ Each operation requires its capability to be enabled during setup.
 | `files.download`        | Download files when the matching read capability is also enabled |
 | `bank-statements.write` | Prepare a bank statement form without saving it                  |
 
-`files.download` requires an approved export folder. `bank-statements.write`
-requires an approved upload folder.
+`files.download` requires an approved download folder.
+`bank-statements.write` requires an approved bank-statement folder.
 
 Inspect the active configuration with:
 
@@ -150,8 +172,8 @@ During `lemonaid install`, enable these capabilities:
 - `payroll.read`
 - `files.download`
 
-Approve a parent directory as an export root, then create an empty archive
-directory below it:
+Approve a parent as a download and archive folder, then create an empty archive
+directory inside it:
 
 ```sh
 mkdir -p /absolute/path/to/bookkeeping/company-archive
@@ -170,9 +192,9 @@ lemonaid sync \
 ```
 
 The archive directory must exist, be empty or contain a compatible archive,
-and live below an approved export root. For an empty directory, the command
-verifies the live company identity before materializing its embedded archive
-template. It then captures the complete available catalog, calendar-month
+and live inside an approved download and archive folder. For an empty directory,
+the command verifies the live company identity before materializing the embedded
+archive template. It then captures the complete available catalog, calendar-month
 records, downloaded files, payroll inventory, and authorized fiscal-year
 ledger reports.
 
@@ -256,7 +278,7 @@ Inspect `manifests/integrity.json`, `exports/runs.csv`, and
 ## Download files
 
 Downloads require `files.download`, the matching read capability, and an
-existing output directory under an approved export folder.
+existing output directory inside an approved download folder.
 
 ```sh
 lemonaid receipts download \
@@ -289,8 +311,8 @@ company, file, and month in Chrome before clicking Save.
 | Chrome connection is unavailable | Open and reload the signed-in Lemonaid tab                 |
 | The wrong company is active      | Switch to the configured company and run `lemonaid doctor` |
 | A capability is missing          | Run `lemonaid install` and enable it                       |
-| An archive path is rejected      | Approve its parent as an export root with `lemonaid install` |
-| A download is rejected           | Use an existing directory under an approved export folder  |
+| An archive path is rejected      | Approve its parent with `lemonaid install --download-folder` |
+| A download is rejected           | Use a directory inside an approved download folder         |
 | A sync fails                     | Preserve and inspect `sync/failed/`, then rerun the command |
 | The extension does not connect   | Reload the unpacked extension and the Lemonaid tab         |
 

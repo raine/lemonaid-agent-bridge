@@ -193,7 +193,9 @@ mod tests {
         assert!(SKILL_BODY.contains("never retries"));
         assert!(SKILL_BODY.contains("named operations"));
         assert!(SKILL_BODY.contains("files.download"));
-        assert!(SKILL_BODY.contains("approved export root"));
+        assert!(SKILL_BODY.contains("approved download folder"));
+        assert!(SKILL_BODY.contains("sync contract version 2"));
+        assert!(SKILL_BODY.contains("--extension-directory"));
         assert!(SKILL_BODY.contains("lemonaid receipts download"));
         assert!(SKILL_BODY.contains("lemonaid reports download"));
     }
