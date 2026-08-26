@@ -3,7 +3,7 @@ title: Changelog
 description: Release notes for Lemonaid Agent Bridge.
 ---
 
-## Unreleased
+## v0.1.2 (2026-08-26)
 
 - Fix: Interactive `lemonaid install` prompts insert pasted text once.
 - Make the unpacked extension easy to select in Chrome, support a saved custom
