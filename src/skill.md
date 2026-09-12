@@ -163,6 +163,15 @@ positive dot/comma amount with at most two decimals and maximum 999999.99, and
 contain 1 to 100 pages, and fit the approved limit, at most 25 MiB. Encrypted,
 interactive, malformed and unsupported PDFs are refused before upload.
 
+The file worker has a 45-second total budget covering folder checks, file reads,
+PDF parsing, transfer of chunks to Chrome and the final identity check. Slow
+Chrome output can exhaust it. Without the final `receipt_end` message, Chrome
+has not authorized or started the server upload, even if chunks arrived. If a
+worker is still stopping or cannot be reaped, wait for cleanup; further receipt
+workers are refused meanwhile. If it persists, inspect the bridge and OS
+permission state before restarting the bridge. Never automatically retry or
+change folder permissions to release an uninspected stalled process.
+
 Attachments support only unlocked undeleted plain purchases (`type=tosite`).
 Invoice/payment/other categories, workflow transitions, unsupported fields or
 page ordering are refused. Preserve existing accounting fields, notes, originals,

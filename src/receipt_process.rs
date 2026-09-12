@@ -11,6 +11,7 @@ use tokio::time::Instant;
 pub(crate) static FILE_SLOT: Semaphore = Semaphore::const_new(1);
 pub(crate) static PDF_SLOT: Semaphore = Semaphore::const_new(1);
 pub(crate) const REAP_GRACE: Duration = Duration::from_secs(2);
+const STOPPING_ERROR: &str = "Receipt worker is still stopping. Wait for cleanup; if it persists, inspect the bridge before restarting it. Do not automatically retry.";
 
 pub(crate) struct Process {
     pub stdin: Option<ChildStdin>,
@@ -26,9 +27,7 @@ impl Process {
         slot: &'static Semaphore,
         timeout: Duration,
     ) -> Result<Self> {
-        let permit = slot
-            .try_acquire()
-            .context("Receipt worker is still stopping; retry later.")?;
+        let permit = slot.try_acquire().context(STOPPING_ERROR)?;
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -94,9 +93,9 @@ impl Process {
         drop(cancel);
         tokio::time::timeout(REAP_GRACE, done)
             .await
-            .context("Receipt worker is still stopping.")?
+            .context(STOPPING_ERROR)?
             .context("Receipt worker supervisor closed.")?
-            .context("Unable to reap receipt worker.")
+            .context("Unable to reap receipt worker. Inspect the bridge before restarting it; do not automatically retry.")
     }
 
     pub async fn wait(self) -> Result<std::process::ExitStatus> {
@@ -113,7 +112,7 @@ impl Process {
             .await
             .context("Receipt worker exceeded its time limit.")?
             .context("Receipt worker supervisor closed.")?
-            .context("Unable to reap receipt worker.");
+            .context("Unable to reap receipt worker. Inspect the bridge before restarting it; do not automatically retry.");
         drop(cancel);
         result
     }

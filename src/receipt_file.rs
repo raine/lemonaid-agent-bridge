@@ -15,6 +15,7 @@ use crate::receipt_process::{self, Process};
 pub const MAX_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_CONTROL: usize = 64 * 1024;
 const FILE_TIMEOUT: Duration = Duration::from_secs(45);
+const FILE_DEADLINE_ERROR: &str = "Receipt preparation/transfer exceeded the total 45-second file-worker limit (including PDF parsing and transfer to Chrome); no browser upload was started. Do not automatically retry.";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -113,8 +114,14 @@ impl ReceiptFile {
             Ok::<_, anyhow::Error>((header, bytes))
         })
         .await
-        .context("Receipt file preparation exceeded its time limit; nothing uploaded.")
-        .and_then(|result| result);
+        .context(FILE_DEADLINE_ERROR)
+        .and_then(|result| {
+            ensure!(
+                tokio::time::Instant::now() < process.deadline,
+                FILE_DEADLINE_ERROR
+            );
+            result
+        });
         match prepared {
             Ok((header, bytes)) => Ok(Self {
                 file_name: header.file_name,
@@ -130,13 +137,18 @@ impl ReceiptFile {
     }
 
     pub async fn ensure_path_identity(&mut self) -> Result<()> {
-        tokio::time::timeout_at(self.process.deadline, async {
+        let checked = tokio::time::timeout_at(self.process.deadline, async {
             self.process.stdin.as_mut().unwrap().write_all(b"C").await?;
             let reply: CheckReply = read_reply(&mut self.process).await?;
             reply.map_err(anyhow::Error::msg)
         })
         .await
-        .context("Receipt file identity check exceeded its time limit; transfer not completed.")?
+        .context(FILE_DEADLINE_ERROR)?;
+        ensure!(
+            tokio::time::Instant::now() < self.process.deadline,
+            FILE_DEADLINE_ERROR
+        );
+        checked
     }
 
     pub async fn close(self) -> Result<()> {

@@ -323,6 +323,19 @@ Local parsing does not guarantee subsequent server rendering. The parser child
 has an 8-second CPU limit, 12-second parent timeout, and 512 MiB live Rust-heap
 allocation budget. That budget is not an RSS limit or a security sandbox.
 
+The file worker has a **45-second total budget**, including approved-folder
+checks, reading the PDF, parsing it, sending chunks to Chrome and the final file
+identity check. Slow Chrome output can exhaust this budget even if the PDF opens
+quickly. On expiry, the transfer cannot complete. Chrome does not authorize or
+start a server upload without the final transfer-completion message
+(`receipt_end`), even if it has already received PDF chunks.
+
+If a receipt worker is still stopping or cannot be reaped, wait for cleanup.
+Further receipt workers are refused while cleanup is pending. If it persists,
+inspect the bridge and the OS permission state before restarting the bridge.
+Do not automatically retry the command or change folder permissions to release
+an uninspected stalled process.
+
 The preview parses the local PDF and reads the configured company and receipt
 inventory. It does not upload, navigate, edit a form, or save. Review the local
 PDF, file checksum/page count, company, purchase details including the VAT

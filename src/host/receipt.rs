@@ -93,7 +93,7 @@ def reply(value):
 n = struct.unpack('<I', sys.stdin.buffer.read(4))[0]
 sys.stdin.buffer.read(n)
 gate(0)
-data = bytes.fromhex(data)
+data = open(data, 'rb').read()
 reply({'Ok': {'file_name': 'receipt.pdf', 'size': len(data)}})
 sys.stdout.buffer.write(data)
 sys.stdout.buffer.flush()
@@ -105,13 +105,19 @@ sys.stdin.buffer.read()
 "#;
 
     fn command(root: &Path, block: usize) -> tokio::process::Command {
+        command_with_bytes(root, block, &crate::receipt_pdf::tests::fixture(1))
+    }
+
+    fn command_with_bytes(root: &Path, block: usize, bytes: &[u8]) -> tokio::process::Command {
+        let snapshot = root.join("snapshot.pdf");
+        std::fs::write(&snapshot, bytes).unwrap();
         let mut command = tokio::process::Command::new("/usr/bin/python3");
         command
             .arg("-c")
             .arg(WORKER)
             .arg(root)
             .arg(block.to_string())
-            .arg(hex::encode(crate::receipt_pdf::tests::fixture(1)));
+            .arg(snapshot);
         command
     }
 
@@ -236,6 +242,69 @@ sys.stdin.buffer.read()
                 assert!(receiver.try_recv().is_err());
             }
         }
+        // Native backpressure can exhaust the worker's total budget even when
+        // root resolution, parsing and the first identity check all succeed.
+        let root = tempfile::tempdir().unwrap();
+        let mut document =
+            lopdf::Document::load_mem(&crate::receipt_pdf::tests::fixture(1)).unwrap();
+        document.add_object(lopdf::Stream::new(
+            lopdf::Dictionary::new(),
+            vec![b' '; FILE_CHUNK_BYTES],
+        ));
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        assert_eq!(bytes.len().div_ceil(FILE_CHUNK_BYTES), 2);
+        let cmd = command_with_bytes(root.path(), 9, &bytes);
+        let transfer_params = params();
+        let (sender, mut receiver) = mpsc::channel(2);
+        let native = Forwarder::new(sender, Fence::new(Instant::now() + Duration::from_secs(5)));
+        let task = tokio::spawn(async move {
+            let file = ReceiptFile::prepare_command(
+                &[],
+                1024 * 1024,
+                &transfer_params.file_path,
+                cmd,
+                Duration::from_millis(600),
+            )
+            .await?;
+            send_prepared(
+                "backpressure",
+                "receipts.create",
+                &transfer_params,
+                file,
+                &native,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while receiver.len() != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        reaped(root.path()).await;
+        assert!(
+            !task.is_finished(),
+            "the native queue must still hold back the second chunk"
+        );
+        let mut types = Vec::new();
+        while let Some(message) = receiver.recv().await {
+            types.push(message["type"].as_str().unwrap().to_owned());
+        }
+        let error = task.await.unwrap().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("total 45-second file-worker limit")
+        );
+        assert!(error.to_string().contains("no browser upload was started"));
+        assert_eq!(
+            types,
+            vec!["receipt_start", "receipt_chunk", "receipt_chunk"]
+        );
+        reaped(root.path()).await;
+
         let root = tempfile::tempdir().unwrap();
         let mut params = params();
         params.confirmed = false;
