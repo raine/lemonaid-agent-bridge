@@ -12,8 +12,8 @@ type CommandHandler = (
   params: Record<string, unknown>,
 ) => Promise<unknown>;
 type TransferAction =
-  | "receipts.prepare"
-  | "receipts.attachment.prepare"
+  | "receipts.create"
+  | "receipts.attach"
   | "bank-statements.prepare"
   | "receipts.pdf.download"
   | "invoices.pdf.download"
@@ -55,8 +55,8 @@ export class CommandService {
     if (!isBridgeAction(action))
       throw new Error("The local helper requested an unsupported action.");
     if (
-      action === "receipts.prepare" ||
-      action === "receipts.attachment.prepare" ||
+      action === "receipts.create" ||
+      action === "receipts.attach" ||
       action === "bank-statements.prepare" ||
       action === "receipts.pdf.download" ||
       action === "invoices.pdf.download" ||

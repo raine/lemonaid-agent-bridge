@@ -26,6 +26,7 @@ hex = "0.4"
 hmac = "0.12"
 libc = "0.2"
 md-5 = "0.10"
+lopdf = { version = "=0.40.0", default-features = false }
 percent-encoding = "2.3"
 rand = "0.9"
 serde = { version = "1.0", features = ["derive"] }

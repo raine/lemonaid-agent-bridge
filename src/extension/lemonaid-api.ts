@@ -234,6 +234,38 @@ function decodeFields(
   );
 }
 
+export function assertReceiptAuthClaims(
+  auth: Auth,
+  customerId: string,
+  customerKey: string,
+): void {
+  try {
+    const part = auth.token.split(".")[1];
+    if (!part) throw new Error();
+    const payload = part.replace(/-/g, "+").replace(/_/g, "/");
+    const claims = JSON.parse(
+      atob(payload.padEnd(Math.ceil(payload.length / 4) * 4, "=")),
+    ) as Record<string, unknown>;
+    if (
+      claims.sub !== auth.uid ||
+      claims.euid != null ||
+      claims.asiakasavain !== customerKey ||
+      !(
+        typeof claims.clientid === "string" ||
+        typeof claims.clientid === "number"
+      ) ||
+      String(claims.clientid) !== customerId ||
+      typeof claims.exp !== "number" ||
+      claims.exp * 1000 <= Date.now()
+    )
+      throw new Error();
+  } catch {
+    throw new Error(
+      "Pinned Firebase Auth claims do not match the configured receipt company. No upload is permitted.",
+    );
+  }
+}
+
 function decodeDocument(document: FirestoreDocument): {
   id: string;
   path: string;
@@ -837,12 +869,24 @@ export class LemonaidApi {
     };
   }
 
-  async receiptPreparationSnapshot(
+  async receiptSaveSnapshot(
     auth: Auth,
     params: { recordId: string | null; date: string | null },
   ): Promise<Record<string, unknown>> {
     const scope = await this.resolveScope(auth);
+    assertReceiptAuthClaims(auth, scope.customerId, scope.customerKey);
+    const scopedPrefix = `projects/${this.staticConfig.firebaseProjectId}/databases/(default)/documents/`;
+    if (
+      !/^[A-Za-z0-9_-]+$/.test(scope.customerId) ||
+      !/^[A-Za-z0-9_-]+$/.test(scope.customerKey) ||
+      scope.user.path !== `${scopedPrefix}kayttajat/${auth.uid}` ||
+      scope.customer.path !== `${scopedPrefix}customers/${scope.customerKey}`
+    )
+      throw new Error(
+        "Receipt user/customer document identity does not match the pinned scope.",
+      );
     const company = {
+      userId: auth.uid,
       businessId: this.session.config.businessId,
       customerId: scope.customerId,
       customerKey: scope.customerKey,
@@ -860,7 +904,12 @@ export class LemonaidApi {
           "Receipt response does not identify the exact company and target.",
         );
       const record = decodeDocument(document);
-      return { company, record, category: categoryForReceipt(record.fields) };
+      return {
+        company,
+        record,
+        rawRecord: document,
+        category: categoryForReceipt(record.fields),
+      };
     }
     const date = params.date || "";
     const { documents, queriedMonths, queryWasFull } =
@@ -897,8 +946,37 @@ export class LemonaidApi {
       throw new Error(
         "Duplicate search contains records without a usable date; refusing preparation.",
       );
+    const settings = scope.user.fields;
+    let vatDefault: number | null = null;
+    if (
+      settings.prosessinOsat != null &&
+      !Array.isArray(settings.prosessinOsat)
+    )
+      throw new Error("Unsupported VAT settings.");
+    if (
+      (settings.prosessinOsat as { tunniste?: string }[] | undefined)?.some(
+        (part) => part.tunniste === "editalv",
+      )
+    ) {
+      if (!Array.isArray(settings.alvVahennysoikeusPortaat))
+        throw new Error("Unsupported VAT defaults.");
+      for (const step of settings.alvVahennysoikeusPortaat as {
+        arvo?: unknown;
+        oletus?: unknown;
+      }[]) {
+        if (typeof step.arvo !== "number" || !Number.isFinite(step.arvo))
+          throw new Error("Unsupported VAT default value.");
+        if (step.oletus) vatDefault = step.arvo;
+      }
+    }
     return {
       company,
+      vatDefault,
+      timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      userSettings: {
+        prosessinOsat: settings.prosessinOsat ?? null,
+        alvVahennysoikeusPortaat: settings.alvVahennysoikeusPortaat ?? null,
+      },
       complete: true,
       queriedMonths,
       records: records.filter(

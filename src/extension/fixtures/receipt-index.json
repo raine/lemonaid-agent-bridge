@@ -1,0 +1,182 @@
+[
+  {
+    "timezone": "Europe/Helsinki",
+    "fields": {
+      "type": "tosite",
+      "selite": "synthetic receipt",
+      "sum": 1.23,
+      "summa": 1.23,
+      "maksutapa": 1,
+      "localPvm": {
+        "year": 2026,
+        "month": 3,
+        "day": 29
+      },
+      "alvVahennysoikeus": null,
+      "poistettu": false,
+      "tallennettuKannykassa": "2026-03-29T01:30:00.000Z"
+    },
+    "count": 960,
+    "sha256": "1db67aa05d07da3a957fbcd364abec6389b889a65d9643567c54f61fb652e394"
+  },
+  {
+    "timezone": "Europe/Helsinki",
+    "fields": {
+      "type": "tosite",
+      "selite": "Ää Öö 😀., multi note",
+      "sum": 999999.99,
+      "summa": 999999.99,
+      "maksutapa": 2,
+      "localPvm": {
+        "year": 2026,
+        "month": 10,
+        "day": 25
+      },
+      "alvVahennysoikeus": null,
+      "poistettu": false,
+      "tallennettuKannykassa": "2026-10-25T01:30:00.000Z"
+    },
+    "count": 1104,
+    "sha256": "816f7e899ada7763626de1bac4e8c5ec19ab926716cc465ceabe3527416dac65"
+  },
+  {
+    "timezone": "Europe/Helsinki",
+    "fields": {
+      "type": "tosite",
+      "selite": "",
+      "sum": 0.01,
+      "summa": 0.01,
+      "maksutapa": 1,
+      "localPvm": {
+        "year": 2024,
+        "month": 2,
+        "day": 29
+      },
+      "alvVahennysoikeus": null,
+      "poistettu": false,
+      "tallennettuKannykassa": "2024-02-29T01:30:00.000Z"
+    },
+    "count": 288,
+    "sha256": "b8b0f481c6e0ba3f88ff7fd67be1662e2185d4f911f1fe0eaab2bfb0972caf6c"
+  },
+  {
+    "timezone": "America/New_York",
+    "fields": {
+      "type": "tosite",
+      "selite": "synthetic receipt",
+      "sum": 1.23,
+      "summa": 1.23,
+      "maksutapa": 1,
+      "localPvm": {
+        "year": 2026,
+        "month": 3,
+        "day": 29
+      },
+      "alvVahennysoikeus": null,
+      "poistettu": false,
+      "tallennettuKannykassa": "2026-03-29T01:30:00.000Z"
+    },
+    "count": 960,
+    "sha256": "a207901d70ce1ed7a9d890588ccd267cd49f4766f87c0f83344ba3df898cb2e1"
+  },
+  {
+    "timezone": "America/New_York",
+    "fields": {
+      "type": "tosite",
+      "selite": "Ää Öö 😀., multi note",
+      "sum": 999999.99,
+      "summa": 999999.99,
+      "maksutapa": 2,
+      "localPvm": {
+        "year": 2026,
+        "month": 10,
+        "day": 25
+      },
+      "alvVahennysoikeus": null,
+      "poistettu": false,
+      "tallennettuKannykassa": "2026-10-25T01:30:00.000Z"
+    },
+    "count": 1104,
+    "sha256": "d39415345519baeaf6002f658989fed566d80e6d5721c7140ff99a135c671ed6"
+  },
+  {
+    "timezone": "America/New_York",
+    "fields": {
+      "type": "tosite",
+      "selite": "",
+      "sum": 0.01,
+      "summa": 0.01,
+      "maksutapa": 1,
+      "localPvm": {
+        "year": 2024,
+        "month": 2,
+        "day": 29
+      },
+      "alvVahennysoikeus": null,
+      "poistettu": false,
+      "tallennettuKannykassa": "2024-02-29T01:30:00.000Z"
+    },
+    "count": 288,
+    "sha256": "006cf14529d20a638f0383e7d75a92df30a7b708d6761cad9175f4629e4cbdac"
+  },
+  {
+    "timezone": "UTC",
+    "fields": {
+      "type": "tosite",
+      "selite": "synthetic receipt",
+      "sum": 1.23,
+      "summa": 1.23,
+      "maksutapa": 1,
+      "localPvm": {
+        "year": 2026,
+        "month": 3,
+        "day": 29
+      },
+      "alvVahennysoikeus": null,
+      "poistettu": false,
+      "tallennettuKannykassa": "2026-03-29T01:30:00.000Z"
+    },
+    "count": 960,
+    "sha256": "1db67aa05d07da3a957fbcd364abec6389b889a65d9643567c54f61fb652e394"
+  },
+  {
+    "timezone": "UTC",
+    "fields": {
+      "type": "tosite",
+      "selite": "Ää Öö 😀., multi note",
+      "sum": 999999.99,
+      "summa": 999999.99,
+      "maksutapa": 2,
+      "localPvm": {
+        "year": 2026,
+        "month": 10,
+        "day": 25
+      },
+      "alvVahennysoikeus": null,
+      "poistettu": false,
+      "tallennettuKannykassa": "2026-10-25T01:30:00.000Z"
+    },
+    "count": 1104,
+    "sha256": "816f7e899ada7763626de1bac4e8c5ec19ab926716cc465ceabe3527416dac65"
+  },
+  {
+    "timezone": "UTC",
+    "fields": {
+      "type": "tosite",
+      "selite": "",
+      "sum": 0.01,
+      "summa": 0.01,
+      "maksutapa": 1,
+      "localPvm": {
+        "year": 2024,
+        "month": 2,
+        "day": 29
+      },
+      "alvVahennysoikeus": null,
+      "poistettu": false,
+      "tallennettuKannykassa": "2024-02-29T01:30:00.000Z"
+    },
+    "count": 288,
+    "sha256": "b8b0f481c6e0ba3f88ff7fd67be1662e2185d4f911f1fe0eaab2bfb0972caf6c"
+  }
+]

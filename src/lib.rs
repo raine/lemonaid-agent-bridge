@@ -10,6 +10,9 @@ mod filesystem;
 mod host;
 mod install;
 mod protocol;
+mod receipt_allocator;
+pub mod receipt_pdf;
+
 mod skill;
 mod sync;
 

@@ -11,7 +11,8 @@
     "https://firestore.googleapis.com/*",
     "https://europe-west1-eu-lemonaid.cloudfunctions.net/*",
     "https://securetoken.googleapis.com/*",
-    "https://secure.salaxy.com/*"
+    "https://secure.salaxy.com/*",
+    "https://firebasestorage.googleapis.com/*"
   ],
   "background": {
     "service_worker": "background.js"

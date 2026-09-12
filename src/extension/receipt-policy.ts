@@ -1,4 +1,5 @@
 export interface ReceiptFile {
+  pages: number;
   fileName: string;
   size: number;
   sha256: string;
@@ -17,6 +18,7 @@ export interface ReceiptIntent {
   file: ReceiptFile;
 }
 export interface ReceiptCompany {
+  userId: string;
   businessId: string;
   customerId: string;
   customerKey: string;
@@ -27,6 +29,10 @@ export interface ReceiptRecord {
   fields: Record<string, unknown>;
 }
 export interface ReceiptSnapshot {
+  timeZone?: string;
+  rawRecord?: import("./receipt-record.js").WireDocument;
+  vatDefault?: number | null;
+  userSettings?: Record<string, unknown>;
   company: ReceiptCompany;
   category?: string;
   record?: ReceiptRecord;
@@ -35,7 +41,7 @@ export interface ReceiptSnapshot {
   records?: ReceiptRecord[];
 }
 export const receiptSideEffects =
-  "Selecting the PDF uploads it to Lemonaid storage and may invoke server PDF processing before Save. Unsaved uploads can remain on the server. The bridge never saves, sends, deletes, or retries an upload. On failure, inspect Chrome before taking further action.";
+  "Authorization permits PDF storage upload, receipt/history/mapping writes and a processing job. Uploaded originals can remain if save fails. No automatic upload/write retry or deletion is performed. Backend processing is not verified. Duplicate checking is not globally serializable.";
 
 export function minorUnits(value: unknown): number {
   if (typeof value !== "string" || !/^\d{1,6}(?:[.,]\d{1,2})?$/.test(value))
@@ -65,6 +71,9 @@ export function validateReceiptIntent(
   const file = intent.file;
   if (
     !file ||
+    !Number.isSafeInteger(file.pages) ||
+    file.pages < 1 ||
+    file.pages > 100 ||
     typeof file.fileName !== "string" ||
     !/^[^/\\]{1,251}\.pdf$/i.test(file.fileName) ||
     file.fileName.includes("\0") ||
@@ -150,9 +159,17 @@ export function assessReceipt(
     const record = snapshot.record;
     if (!record || record.id !== intent.recordId)
       throw new Error("Exact attachment target is missing.");
-    if (!["purchase", "purchase-invoice"].includes(snapshot.category || ""))
+    if (snapshot.category !== "purchase" || record.fields.type !== "tosite")
       throw new Error(
-        "Attachment preparation supports only purchase and purchase-invoice records. Other categories lack validated completion evidence.",
+        "Only plain purchase receipts support additive save. Invoice, payment and other categories are unsupported.",
+      );
+    if (
+      ["x", "m", "w", "b", "maksutiedot"].some(
+        (key) => record.fields[key] != null,
+      )
+    )
+      throw new Error(
+        "Receipt requires a workflow transition, not an additive attachment save.",
       );
     if (
       record.fields.poistettu === true ||

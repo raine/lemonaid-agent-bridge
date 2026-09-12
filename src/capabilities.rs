@@ -4,9 +4,9 @@ use crate::protocol::Action;
 
 pub const ACTION_CAPABILITIES: [(&str, &[&str]); 21] = [
     ("doctor", &[]),
-    ("receipts.prepare", &["receipts.read", "receipts.write"]),
+    ("receipts.create", &["receipts.read", "receipts.write"]),
     (
-        "receipts.attachment.prepare",
+        "receipts.attach",
         &["receipts.read", "receipts.attachments.write"],
     ),
     ("profile.get", &["profile.read"]),
@@ -44,8 +44,8 @@ pub const ACTION_CAPABILITIES: [(&str, &[&str]); 21] = [
 pub fn required_capabilities(action: &Action) -> &'static [&'static str] {
     match action {
         Action::HostRestart(_) | Action::Doctor(_) => &[],
-        Action::ReceiptPrepare(_) => &["receipts.read", "receipts.write"],
-        Action::ReceiptAttachmentPrepare(_) => &["receipts.read", "receipts.attachments.write"],
+        Action::ReceiptCreate(_) => &["receipts.read", "receipts.write"],
+        Action::ReceiptAttach(_) => &["receipts.read", "receipts.attachments.write"],
         Action::ProfileGet(_) => &["profile.read"],
         Action::AccountingStatus(_) => &["accounting.read"],
         Action::ReceiptsList(_) | Action::ReceiptsGet(_) => &["receipts.read"],

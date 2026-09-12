@@ -9,14 +9,9 @@ import {
   type ReceiptIntent,
   type ReceiptSnapshot,
 } from "./receipt-policy.js";
-import {
-  verifyAttachmentFields,
-  verifyPreparedDom,
-} from "./receipt-service.js";
-import type { ReceiptDomSnapshot } from "./receipt-dom.js";
-
 const date = new Date().toISOString().slice(0, 10);
 const file = {
+  pages: 1,
   fileName: "synthetic.pdf",
   size: 8,
   sha256: "a".repeat(64),
@@ -39,6 +34,7 @@ function intent(attachment = false): ReceiptIntent {
 function snapshot(attachment = false): ReceiptSnapshot {
   return {
     company: {
+      userId: "user-1",
       businessId: "1234567-8",
       customerId: "customer-1",
       customerKey: "key-1",
@@ -50,6 +46,7 @@ function snapshot(attachment = false): ReceiptSnapshot {
           record: {
             id: "receipt-1",
             fields: {
+              type: "tosite",
               kuvakansio: "folder-1",
               summa: 1.23,
               maksutapa: 1,
@@ -67,23 +64,6 @@ function snapshot(attachment = false): ReceiptSnapshot {
       : { complete: true, queriedMonths: 1, records: [] }),
   };
 }
-function dom(): ReceiptDomSnapshot {
-  return {
-    path: "/tositteet/muokkaus/receipt-1",
-    companyName: "Example Oy",
-    fileInputs: 1,
-    editable: false,
-    errors: false,
-    fields: [
-      { control: "tositteenPvm", value: "12.09.2026", disabled: false },
-      { control: "summa", value: "1,23", disabled: false },
-      { control: "lisatiedot", value: "keep note", disabled: false },
-    ],
-    choices: [{ text: "Yrityksen tililtä", selected: true }],
-    previews: [{ source: "blob:old", loaded: true, pages: "1 / 2" }],
-  };
-}
-
 describe("strict receipt input and authorization policy", () => {
   test.each([
     "0",
@@ -182,12 +162,12 @@ describe("strict receipt input and authorization policy", () => {
       }),
     ).toThrow("imprecise");
   });
-  test.each(["sales", "bank", "payroll", "payment"])(
+  test.each(["sales", "bank", "payroll", "payment", "purchase-invoice"])(
     "gates unsupported category %s",
     (category) => {
       expect(() =>
         assessReceipt(intent(true), { ...snapshot(true), category }),
-      ).toThrow("supports only");
+      ).toThrow("plain purchase");
     },
   );
   test("rejects deleted, accountant-locked, missing, and wrong targets", () => {
@@ -261,86 +241,5 @@ describe("strict receipt input and authorization policy", () => {
       ),
     ).toThrow();
     expect(canonical({ b: 1, a: 2 })).toBe(canonical({ a: 2, b: 1 }));
-  });
-});
-
-describe("attachment-only completion readback", () => {
-  test.each(["purchase", "purchase-invoice"])(
-    "preserves accounting details and multipage originals for %s",
-    (category) => {
-      const target = { ...snapshot(true), category };
-      const before = dom();
-      const after = {
-        ...before,
-        previews: [
-          ...before.previews,
-          { source: "blob:new", loaded: true, pages: "1 / 2" },
-        ],
-      };
-      expect(() => verifyAttachmentFields(before, target)).not.toThrow();
-      expect(() =>
-        verifyPreparedDom(intent(true), before, after),
-      ).not.toThrow();
-      for (const changes of [
-        {
-          fields: before.fields.map((field) => ({ ...field, disabled: true })),
-        },
-        { choices: [{ text: "Omalla rahalla", selected: true }] },
-        { errors: true },
-        { path: "/tositteet/osto" },
-        { companyName: "Other Oy" },
-      ])
-        expect(() =>
-          verifyPreparedDom(intent(true), before, { ...after, ...changes }),
-        ).toThrow();
-      expect(() =>
-        verifyPreparedDom(intent(true), before, {
-          ...after,
-          fields: before.fields.map((field) =>
-            field.control === "lisatiedot"
-              ? { ...field, value: "changed" }
-              : field,
-          ),
-        }),
-      ).toThrow();
-    },
-  );
-  test("does not mistake input assignment, old previews, parse errors, or unloaded new pages for success", () => {
-    const before = dom();
-    for (const previews of [
-      before.previews,
-      [...before.previews, { source: "blob:new", loaded: false, pages: "" }],
-      [{ source: "blob:new", loaded: true, pages: "" }],
-      [...before.previews, ...before.previews],
-    ])
-      expect(() =>
-        verifyPreparedDom(intent(true), before, { ...before, previews }),
-      ).toThrow();
-  });
-  test("refuses editor defaults which silently change VAT or notes", () => {
-    const before = dom();
-    expect(() =>
-      verifyAttachmentFields(
-        {
-          ...before,
-          fields: [
-            ...before.fields,
-            { control: "alvVahennysoikeus", value: "100 %", disabled: false },
-          ],
-        },
-        snapshot(true),
-      ),
-    ).toThrow();
-    expect(() =>
-      verifyAttachmentFields(
-        {
-          ...before,
-          fields: before.fields.map((field) =>
-            field.control === "lisatiedot" ? { ...field, value: "" } : field,
-          ),
-        },
-        snapshot(true),
-      ),
-    ).toThrow();
   });
 });

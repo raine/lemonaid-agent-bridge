@@ -270,7 +270,7 @@ export class TabRegistry {
   receiptTab(): number {
     if (this.connections.size !== 1 || !this.session.optionalConfig)
       throw new Error(
-        "Receipt preparation requires exactly one connected Lemonaid tab.",
+        "Receipt saving requires exactly one connected Lemonaid tab.",
       );
     return this.connections.keys().next().value!;
   }
@@ -325,22 +325,6 @@ export class TabRegistry {
     const tab = this.configuredTab();
     if (!tab) throw new Error("Open the configured Lemonaid tab in Chrome.");
     const [tabId] = tab;
-    const priorReceipt = await chrome.scripting.executeScript({
-      target: { tabId },
-      world: "MAIN",
-      func: () =>
-        Boolean(
-          (
-            globalThis as typeof globalThis & {
-              __lemonaidReceiptWatch?: unknown;
-            }
-          ).__lemonaidReceiptWatch,
-        ),
-    });
-    if (priorReceipt[0]?.result !== false)
-      throw new Error(
-        "A receipt preparation is unresolved. Inspect and reload the tab manually before preparing a bank statement.",
-      );
     await chrome.tabs.update(tabId, {
       url: `${this.staticConfig.portalOrigin}/tositteet/tiliote`,
       active: true,

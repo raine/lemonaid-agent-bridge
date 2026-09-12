@@ -194,7 +194,7 @@ pub struct BankStatementPrepareParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ReceiptPrepareParams {
+pub struct ReceiptSaveParams {
     pub file_path: PathBuf,
     pub date: Option<String>,
     pub amount: Option<String>,
@@ -234,7 +234,7 @@ pub fn receipt_minor_units(value: &str) -> Result<u32> {
     Ok(minor)
 }
 
-impl ReceiptPrepareParams {
+impl ReceiptSaveParams {
     pub fn validate(&self, attachment: bool) -> Result<()> {
         ensure!(self.file_path.is_absolute(), "PDF path must be absolute.");
         ensure!(
@@ -299,8 +299,8 @@ pub enum Action {
     PayrollRecordGet(PayrollRecordParams),
     PayrollFileDownload(PayrollFileDownloadParams),
     BankStatementPrepare(BankStatementPrepareParams),
-    ReceiptPrepare(ReceiptPrepareParams),
-    ReceiptAttachmentPrepare(ReceiptPrepareParams),
+    ReceiptCreate(ReceiptSaveParams),
+    ReceiptAttach(ReceiptSaveParams),
 }
 
 impl Action {
@@ -326,8 +326,8 @@ impl Action {
             Self::PayrollRecordGet(_) => "payroll.record.get",
             Self::PayrollFileDownload(_) => "payroll.file.download",
             Self::BankStatementPrepare(_) => "bank-statements.prepare",
-            Self::ReceiptPrepare(_) => "receipts.prepare",
-            Self::ReceiptAttachmentPrepare(_) => "receipts.attachment.prepare",
+            Self::ReceiptCreate(_) => "receipts.create",
+            Self::ReceiptAttach(_) => "receipts.attach",
         }
     }
 
@@ -352,7 +352,7 @@ impl Action {
             Self::PayrollRecordGet(params) => serde_json::to_value(params),
             Self::PayrollFileDownload(params) => serde_json::to_value(params),
             Self::BankStatementPrepare(params) => serde_json::to_value(params),
-            Self::ReceiptPrepare(params) | Self::ReceiptAttachmentPrepare(params) => {
+            Self::ReceiptCreate(params) | Self::ReceiptAttach(params) => {
                 serde_json::to_value(params)
             }
         }
@@ -532,14 +532,14 @@ impl Action {
                 validate_output(&params.output)?;
                 Ok(Self::PayrollFileDownload(params))
             }
-            "receipts.prepare" | "receipts.attachment.prepare" => {
-                let params: ReceiptPrepareParams = decode(params)?;
-                let attachment = name == "receipts.attachment.prepare";
+            "receipts.create" | "receipts.attach" => {
+                let params: ReceiptSaveParams = decode(params)?;
+                let attachment = name == "receipts.attach";
                 params.validate(attachment)?;
                 Ok(if attachment {
-                    Self::ReceiptAttachmentPrepare(params)
+                    Self::ReceiptAttach(params)
                 } else {
-                    Self::ReceiptPrepare(params)
+                    Self::ReceiptCreate(params)
                 })
             }
             "bank-statements.prepare" => {
@@ -786,8 +786,8 @@ mod tests {
 
     const SECRET: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-    fn purchase_params() -> ReceiptPrepareParams {
-        ReceiptPrepareParams {
+    fn purchase_params() -> ReceiptSaveParams {
+        ReceiptSaveParams {
             file_path: PathBuf::from("/approved/receipt.pdf"),
             date: Some("2026-09-12".into()),
             amount: Some("12,34".into()),

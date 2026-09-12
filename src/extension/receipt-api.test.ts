@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { LemonaidApi } from "./lemonaid-api.js";
+import { LemonaidApi, assertReceiptAuthClaims } from "./lemonaid-api.js";
 import { BridgeSession } from "./session.js";
 import type { StaticBridgeConfig } from "./background-types.js";
 
@@ -59,6 +59,7 @@ function harness(records: ReturnType<typeof document>[]) {
     let result: unknown;
     if (url.endsWith("/kayttajat/user-1"))
       result = {
+        name: "projects/eu-lemonaid/databases/(default)/documents/kayttajat/user-1",
         fields: {
           asiakasAvain: { stringValue: "key-1" },
           asiakasId: { stringValue: "customer-1" },
@@ -66,6 +67,7 @@ function harness(records: ReturnType<typeof document>[]) {
       };
     else if (url.endsWith("/customers/key-1"))
       result = {
+        name: "projects/eu-lemonaid/databases/(default)/documents/customers/key-1",
         fields: {
           nimi: { stringValue: "Example Oy" },
           ytunnus: { stringValue: businessId },
@@ -89,7 +91,7 @@ function harness(records: ReturnType<typeof document>[]) {
 }
 const auth = {
   uid: "user-1",
-  token: "token",
+  token: `e30.${Buffer.from(JSON.stringify({ sub: "user-1", clientid: "customer-1", asiakasavain: "key-1", exp: Math.floor(Date.now() / 1000) + 3600 })).toString("base64url")}.synthetic`,
   appCheckToken: null,
   mainScript: "main.js",
 };
@@ -99,7 +101,7 @@ describe("read-only receipt preview evidence", () => {
       document("same-day"),
       document("other-day", "customer-1", 260911),
     ]);
-    const snapshot = await h.api.receiptPreparationSnapshot(auth, {
+    const snapshot = await h.api.receiptSaveSnapshot(auth, {
       date: "2026-09-12",
       recordId: null,
     });
@@ -124,7 +126,7 @@ describe("read-only receipt preview evidence", () => {
       document("three", "customer-1", 260910),
     ]);
     await expect(
-      h.api.receiptPreparationSnapshot(auth, {
+      h.api.receiptSaveSnapshot(auth, {
         date: "2026-09-12",
         recordId: null,
       }),
@@ -133,20 +135,20 @@ describe("read-only receipt preview evidence", () => {
   test("rejects wrong company and exact-record response identity", async () => {
     const h = harness([document("receipt-1", "other-company")]);
     await expect(
-      h.api.receiptPreparationSnapshot(auth, {
+      h.api.receiptSaveSnapshot(auth, {
         date: null,
         recordId: "receipt-1",
       }),
     ).rejects.toThrow("exact company");
     await expect(
-      h.api.receiptPreparationSnapshot(auth, {
+      h.api.receiptSaveSnapshot(auth, {
         date: "2026-09-12",
         recordId: null,
       }),
     ).rejects.toThrow("outside");
     h.businessId = "8765432-1";
     await expect(
-      h.api.receiptPreparationSnapshot(auth, {
+      h.api.receiptSaveSnapshot(auth, {
         date: null,
         recordId: "receipt-1",
       }),
@@ -154,7 +156,7 @@ describe("read-only receipt preview evidence", () => {
   });
   test("reads only the exact target for an attachment and preserves original document fields", async () => {
     const h = harness([document("receipt-1")]);
-    const result = await h.api.receiptPreparationSnapshot(auth, {
+    const result = await h.api.receiptSaveSnapshot(auth, {
       date: null,
       recordId: "receipt-1",
     });
@@ -168,5 +170,33 @@ describe("read-only receipt preview evidence", () => {
     expect(h.calls.at(-1)?.url).toEndWith(
       "/kuitit/customer-1/kuitit/receipt-1",
     );
+  });
+});
+
+describe("receipt Auth scope", () => {
+  test.each([
+    { clientid: "another-customer" },
+    { asiakasavain: "another-key" },
+    { sub: "another-user" },
+    { euid: "impersonated" },
+    { exp: 1 },
+    { clientid: null },
+  ])("rejects stale, mismatched or impersonated claims %j", (change) => {
+    const token = `x.${btoa(JSON.stringify({ sub: auth.uid, clientid: "customer-1", asiakasavain: "key-1", exp: Date.now() / 1000 + 600, ...change }))}.x`;
+    expect(() =>
+      assertReceiptAuthClaims({ ...auth, token }, "customer-1", "key-1"),
+    ).toThrow("claims");
+  });
+  test("does not substitute a matching company display name for stable identity", () => {
+    expect(() =>
+      assertReceiptAuthClaims(auth, "same-name-different-id", "key-1"),
+    ).toThrow();
+    expect(() =>
+      assertReceiptAuthClaims(
+        { ...auth, token: "missing" },
+        "customer-1",
+        "key-1",
+      ),
+    ).toThrow();
   });
 });

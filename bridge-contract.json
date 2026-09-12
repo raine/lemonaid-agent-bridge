@@ -40,8 +40,8 @@
     "payroll.record.get": ["payroll.read"],
     "payroll.file.download": ["payroll.read", "files.download"],
     "bank-statements.prepare": ["bank-statements.write"],
-    "receipts.prepare": ["receipts.read", "receipts.write"],
-    "receipts.attachment.prepare": ["receipts.read", "receipts.attachments.write"]
+    "receipts.create": ["receipts.read", "receipts.write"],
+    "receipts.attach": ["receipts.read", "receipts.attachments.write"]
   },
   "readOnly": false,
   "limits": {

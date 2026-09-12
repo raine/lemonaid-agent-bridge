@@ -7,18 +7,18 @@ use tokio::sync::mpsc;
 
 use crate::bookkeeping_file::resolve_bookkeeping_file;
 use crate::config::BridgeConfig;
-use crate::protocol::ReceiptPrepareParams;
+use crate::protocol::ReceiptSaveParams;
 
 use super::statement::FILE_CHUNK_BYTES;
 
 pub async fn send(
     id: &str,
     action: &str,
-    params: &ReceiptPrepareParams,
+    params: &ReceiptSaveParams,
     config: &BridgeConfig,
     native: &mpsc::Sender<Value>,
 ) -> Result<()> {
-    params.validate(action == "receipts.attachment.prepare")?;
+    params.validate(action == "receipts.attach")?;
     let file = resolve_bookkeeping_file(
         &config.upload_roots,
         config.max_file_bytes.min(25 * 1024 * 1024),
@@ -28,12 +28,13 @@ pub async fn send(
         file.bytes().starts_with(b"%PDF-"),
         "File has no PDF header."
     );
+    let pages = crate::receipt_pdf::inspect(file.bytes())?;
     let sha256 = hex::encode(Sha256::digest(file.bytes()));
     let md5 = base64::engine::general_purpose::STANDARD.encode(Md5::digest(file.bytes()));
     let mut intent = serde_json::to_value(params)?;
     intent.as_object_mut().unwrap().remove("filePath");
     intent["file"] = json!({
-        "fileName": file.file_name, "size": file.size, "sha256": sha256, "md5": md5,
+        "fileName": file.file_name, "size": file.size, "sha256": sha256, "md5": md5, "pages": pages,
     });
     file.ensure_path_identity()?;
     if !params.confirmed {
@@ -76,7 +77,8 @@ mod tests {
     async fn preview_transfers_no_bytes_and_same_inode_rewrites_change_authorized_hash() {
         let temporary = tempdir().unwrap();
         let path = temporary.path().join("receipt.pdf");
-        fs::write(&path, b"%PDF-1.4 synthetic one").unwrap();
+        let first = crate::receipt_pdf::tests::fixture(1);
+        fs::write(&path, &first).unwrap();
         let config = BridgeConfig {
             business_id: "1234567-8".into(),
             extension_build_id: "b".repeat(64),
@@ -88,7 +90,7 @@ mod tests {
             max_download_bytes: 1024,
             hmac_secret: "a".repeat(64),
         };
-        let mut params = ReceiptPrepareParams {
+        let mut params = ReceiptSaveParams {
             file_path: path.clone(),
             date: Some("2026-09-12".into()),
             amount: Some("1.23".into()),
@@ -101,17 +103,19 @@ mod tests {
             allow_existing_attachments: false,
         };
         let (sender, mut receiver) = mpsc::channel(4);
-        send("preview", "receipts.prepare", &params, &config, &sender)
+        send("preview", "receipts.create", &params, &config, &sender)
             .await
             .unwrap();
         let preview = receiver.recv().await.unwrap();
         assert_eq!(preview["type"], "command");
         assert!(preview["params"].get("filePath").is_none());
         assert!(receiver.try_recv().is_err());
-        fs::write(&path, b"%PDF-1.4 synthetic two").unwrap();
+        let mut second = first.clone();
+        second.extend_from_slice(b"\n% synthetic same-inode rewrite\n");
+        fs::write(&path, &second).unwrap();
         params.confirmed = true;
         params.authorization = Some(uuid::Uuid::new_v4().to_string());
-        send("transfer", "receipts.prepare", &params, &config, &sender)
+        send("transfer", "receipts.create", &params, &config, &sender)
             .await
             .unwrap();
         let start = receiver.recv().await.unwrap();
@@ -123,12 +127,12 @@ mod tests {
             base64::engine::general_purpose::STANDARD
                 .decode(chunk["data"].as_str().unwrap())
                 .unwrap(),
-            b"%PDF-1.4 synthetic two"
+            second
         );
         assert_eq!(receiver.recv().await.unwrap()["type"], "receipt_end");
         fs::write(&path, b"not a pdf").unwrap();
         assert!(
-            send("bad", "receipts.prepare", &params, &config, &sender)
+            send("bad", "receipts.create", &params, &config, &sender)
                 .await
                 .is_err()
         );

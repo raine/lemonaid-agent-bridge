@@ -11,7 +11,7 @@ use crate::protocol::{
     Action, BankStatementPrepareParams, DocumentPdfParams, EmptyParams, HOST_BUILD_VERSION,
     InvoiceAttachmentDownloadParams, InvoiceInventoryParams, InvoiceListParams,
     InvoicePdfDownloadParams, NATIVE_PROTOCOL_VERSION, PayrollFileDownloadParams,
-    PayrollInventoryParams, PayrollRecordParams, ReceiptListParams, ReceiptPrepareParams,
+    PayrollInventoryParams, PayrollRecordParams, ReceiptListParams, ReceiptSaveParams,
     RecordDownloadParams, RecordParams, ReportParams, ReportPdfParams, document_types,
     payroll_record_types, report_pdf_types,
 };
@@ -61,7 +61,7 @@ enum Command {
         #[command(subcommand)]
         command: AccountingCommand,
     },
-    /// Read records and prepare unsaved purchase receipts or PDF attachments
+    /// Read records, or upload and save purchase receipts and PDF attachments
     Receipts {
         #[command(subcommand)]
         command: ReceiptsCommand,
@@ -384,9 +384,9 @@ enum ReceiptsCommand {
     List(ReceiptListArgs),
     /// Read one record by its Lemonaid ID
     Get(RecordArgs),
-    /// Preview or prepare an unsaved purchase PDF receipt
-    Prepare(ReceiptPrepareArgs),
-    /// Preview or add a PDF to an existing receipt without saving
+    /// Preview or upload and save a purchase PDF receipt
+    Create(ReceiptCreateArgs),
+    /// Preview or upload and save an additive purchase receipt attachment
     Attach(ReceiptAttachArgs),
     /// Download one receipt and its pages as a checksum-verified PDF
     Download(RecordDownloadArgs),
@@ -396,7 +396,7 @@ enum ReceiptsCommand {
 struct ReceiptAuthorizationArgs {
     #[arg(long)]
     file: PathBuf,
-    /// Authorize upload and unsaved form changes after reviewing a preview
+    /// Authorize PDF upload and receipt save after reviewing a preview
     #[arg(long, requires = "authorization")]
     yes: bool,
     /// One-use token from the preview, valid for ten minutes
@@ -405,7 +405,7 @@ struct ReceiptAuthorizationArgs {
 }
 
 #[derive(Args)]
-struct ReceiptPrepareArgs {
+struct ReceiptCreateArgs {
     #[command(flatten)]
     authorization: ReceiptAuthorizationArgs,
     #[arg(long, value_parser = parse_date)]
@@ -726,7 +726,7 @@ pub async fn run() -> Result<()> {
             AccountingCommand::Status => Action::AccountingStatus(EmptyParams {}),
         },
         Command::Receipts { command } => match command {
-            ReceiptsCommand::Prepare(args) => Action::ReceiptPrepare(ReceiptPrepareParams {
+            ReceiptsCommand::Create(args) => Action::ReceiptCreate(ReceiptSaveParams {
                 file_path: args.authorization.file,
                 date: Some(args.date),
                 amount: Some(args.amount),
@@ -738,20 +738,18 @@ pub async fn run() -> Result<()> {
                 allow_duplicate: args.allow_duplicate,
                 allow_existing_attachments: false,
             }),
-            ReceiptsCommand::Attach(args) => {
-                Action::ReceiptAttachmentPrepare(ReceiptPrepareParams {
-                    file_path: args.authorization.file,
-                    date: None,
-                    amount: None,
-                    payment_source: None,
-                    note: None,
-                    record_id: Some(args.id),
-                    confirmed: args.authorization.yes,
-                    authorization: args.authorization.authorization,
-                    allow_duplicate: false,
-                    allow_existing_attachments: args.allow_existing_attachments,
-                })
-            }
+            ReceiptsCommand::Attach(args) => Action::ReceiptAttach(ReceiptSaveParams {
+                file_path: args.authorization.file,
+                date: None,
+                amount: None,
+                payment_source: None,
+                note: None,
+                record_id: Some(args.id),
+                confirmed: args.authorization.yes,
+                authorization: args.authorization.authorization,
+                allow_duplicate: false,
+                allow_existing_attachments: args.allow_existing_attachments,
+            }),
             ReceiptsCommand::List(args) => {
                 ensure!(args.from <= args.to, "--from must be on or before --to.");
                 Action::ReceiptsList(ReceiptListParams {
@@ -873,7 +871,7 @@ pub async fn run() -> Result<()> {
         },
     };
     let receipt_path = match &action {
-        Action::ReceiptPrepare(params) | Action::ReceiptAttachmentPrepare(params) => {
+        Action::ReceiptCreate(params) | Action::ReceiptAttach(params) => {
             Some(params.file_path.clone())
         }
         _ => None,
@@ -1344,7 +1342,7 @@ mod tests {
         let base = [
             "lemonaid",
             "receipts",
-            "prepare",
+            "create",
             "--file",
             "/approved/receipt.pdf",
             "--date",

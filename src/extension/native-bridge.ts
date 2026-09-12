@@ -261,9 +261,7 @@ export class NativeBridge {
         )
           throw new Error("Another PDF preparation is unresolved.");
         if (
-          !["receipts.prepare", "receipts.attachment.prepare"].includes(
-            message.action || "",
-          )
+          !["receipts.create", "receipts.attach"].includes(message.action || "")
         )
           throw new Error("Unsupported receipt transfer action.");
         this.session.requireCapabilities(
@@ -361,8 +359,8 @@ export class NativeBridge {
     }
     if (message.type === messageType.command) {
       if (
-        message.action === "receipts.prepare" ||
-        message.action === "receipts.attachment.prepare"
+        message.action === "receipts.create" ||
+        message.action === "receipts.attach"
       ) {
         if (
           this.statementTransfers.hasActiveTransfer() ||

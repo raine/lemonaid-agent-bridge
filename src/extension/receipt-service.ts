@@ -1,150 +1,222 @@
-import type { ReceiptDomSnapshot } from "./receipt-dom.js";
-import { receiptDomInMainWorld } from "./receipt-dom.js";
-import {
-  receiptObserverInMainWorld,
-  type UploadWatch,
-} from "./receipt-observer.js";
+import type { LemonaidApi } from "./lemonaid-api.js";
+import { assertReceiptAuthClaims } from "./lemonaid-api.js";
+import type { BridgeSession } from "./session.js";
+import type { TabRegistry } from "./tab-registry.js";
 import {
   assessReceipt,
   canonical,
-  minorUnits,
+  intentBinding,
   ReceiptAuthorizations,
   receiptSideEffects,
   validateReceiptIntent,
-  type ReceiptIntent,
   type ReceiptSnapshot,
 } from "./receipt-policy.js";
-import type { LemonaidApi } from "./lemonaid-api.js";
-import type { BridgeSession } from "./session.js";
-import type { TabRegistry } from "./tab-registry.js";
+import {
+  buildReceiptCommit,
+  type ReceiptIds,
+  type WireDocument,
+  type WireValue,
+} from "./receipt-record.js";
+import { ReceiptHttpError, ReceiptTransport } from "./receipt-transport.js";
 
-interface Pin {
-  tabId: number;
-  documentId: string;
-  path: string;
+const journalKey = "receiptSaveOperation";
+type Plan = ReturnType<typeof buildReceiptCommit>;
+interface Journal {
+  id: string;
+  ids: ReceiptIds;
+  company: ReceiptSnapshot["company"];
+  sha256: string;
+  binding: string;
+  phase: string;
+  plan: Plan;
+  originalUploaded: boolean | null;
+  receiptCommitted: boolean | null;
 }
-const delay = (): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, 250));
 
-export function verifyAttachmentFields(
-  dom: ReceiptDomSnapshot,
-  snapshot: ReceiptSnapshot,
-): void {
-  const fields = snapshot.record!.fields;
-  const date = fields.localPvm as
-    | { year?: number; month?: number; day?: number }
-    | undefined;
-  const expectedDate =
-    date &&
-    `${String(date.day).padStart(2, "0")}.${String(date.month).padStart(2, "0")}.${date.year}`;
-  const get = (control: string): string | undefined =>
-    dom.fields.find((field) => field.control === control)?.value;
-  const money = get("summa")?.replace(/\s/g, "").replace(",", ".");
-  if (
-    !expectedDate ||
-    get("tositteenPvm") !== expectedDate ||
-    !money ||
-    Number(money) !== (fields.sum ?? fields.summa) ||
-    get("lisatiedot") !== (fields.selite || "") ||
-    dom.errors
-  )
+function validateJournal(value: unknown): Journal {
+  const fail = (): never => {
     throw new Error(
-      "Visible attachment fields do not match the exact authorized transaction, or the form is invalid.",
+      "Receipt journal is malformed; uploads remain blocked. Maintenance inspection required.",
     );
-  const source =
-    fields.maksutapa === 1
-      ? "Yrityksen tililtä"
-      : fields.maksutapa === 2
-        ? "Omalla rahalla"
-        : null;
+  };
+  if (!value || typeof value !== "object") return fail();
+  const journal = value as Journal;
+  const id = (value: unknown): boolean =>
+    typeof value === "string" && /^[A-Za-z0-9_-]{1,160}$/.test(value);
   if (
-    source &&
-    dom.choices.length &&
-    (dom.choices.filter((card) => card.selected).length !== 1 ||
-      !dom.choices.some((card) => card.selected && card.text === source))
+    !id(journal.id) ||
+    !journal.ids ||
+    ![
+      journal.ids.receipt,
+      journal.ids.original,
+      journal.ids.folder,
+      journal.ids.history,
+    ].every(id) ||
+    !journal.company ||
+    ![
+      journal.company.customerId,
+      journal.company.customerKey,
+      journal.company.userId,
+    ].every(id) ||
+    typeof journal.company.companyName !== "string" ||
+    !/^\d{7}-\d$/.test(journal.company.businessId) ||
+    !/^[a-f0-9]{64}$/.test(journal.sha256) ||
+    typeof journal.binding !== "string" ||
+    journal.binding.length > 30_000 ||
+    ![
+      "upload-started",
+      "uploaded",
+      "commit-started",
+      "commit-acknowledged",
+      "commit-rejected",
+    ].includes(journal.phase) ||
+    ![true, false, null].includes(journal.originalUploaded) ||
+    ![true, false, null].includes(journal.receiptCommitted)
   )
-    throw new Error(
-      "Visible payment source differs from the authorized transaction.",
-    );
-  const vat = dom.fields.find((field) => field.control === "alvVahennysoikeus");
+    return fail();
+  const prefix = "projects/eu-lemonaid/databases/(default)/documents/";
+  const name = `${prefix}kuitit/${journal.company.customerId}/kuitit/${journal.ids.receipt}`;
+  const plan = journal.plan;
   if (
-    vat &&
-    Number(vat.value.replace(/[%\s]/g, "").replace(",", ".")) !==
-      fields.alvVahennysoikeus
+    !plan ||
+    plan.expected?.name !== name ||
+    plan.history?.name !== `${name}/historia/${journal.ids.history}` ||
+    (plan.mapping !== null &&
+      plan.mapping?.name !==
+        `${prefix}avaimet/${journal.company.customerKey}/kuitit-realtimedb/${journal.ids.folder}`) ||
+    !plan.expected.fields ||
+    !plan.history.fields ||
+    plan.expected.fields.avain?.stringValue !== journal.ids.receipt ||
+    plan.expected.fields.kuvakansio?.stringValue !== journal.ids.folder ||
+    !plan.expected.fields.alkuperaiset?.mapValue ||
+    !plan.expected.fields.kuvat?.mapValue
   )
-    throw new Error(
-      "Visible VAT details differ from the authorized transaction.",
-    );
+    return fail();
+  return journal;
 }
-export function verifyPreparedDom(
-  intent: ReceiptIntent,
-  before: ReceiptDomSnapshot,
-  after: ReceiptDomSnapshot,
+
+// Wire values are compared semantically because Firestore can normalize numeric representations.
+export function sameValue(left: WireValue, right: WireValue): boolean {
+  if (
+    !left ||
+    !right ||
+    Object.keys(left).length !== 1 ||
+    Object.keys(right).length !== 1
+  )
+    return false;
+  const integer = (value: WireValue): bigint | null => {
+    if (
+      typeof value.integerValue !== "string" ||
+      !/^-?\d{1,19}$/.test(value.integerValue)
+    )
+      return null;
+    const result = BigInt(value.integerValue);
+    return result >= -(1n << 63n) && result < 1n << 63n ? result : null;
+  };
+  if ("integerValue" in left || "integerValue" in right) {
+    const a =
+      "integerValue" in left
+        ? integer(left)
+        : typeof left.doubleValue === "number" &&
+            Number.isInteger(left.doubleValue)
+          ? BigInt(left.doubleValue)
+          : null;
+    const b =
+      "integerValue" in right
+        ? integer(right)
+        : typeof right.doubleValue === "number" &&
+            Number.isInteger(right.doubleValue)
+          ? BigInt(right.doubleValue)
+          : null;
+    return a !== null && b !== null && a === b;
+  }
+  if (left.mapValue && right.mapValue)
+    return sameFields(
+      (left.mapValue as { fields?: Record<string, WireValue> }).fields || {},
+      (right.mapValue as { fields?: Record<string, WireValue> }).fields || {},
+    );
+  if (left.arrayValue && right.arrayValue) {
+    const a = (left.arrayValue as { values?: WireValue[] }).values || [];
+    const b = (right.arrayValue as { values?: WireValue[] }).values || [];
+    return (
+      Array.isArray(a) &&
+      Array.isArray(b) &&
+      a.length === b.length &&
+      a.every((value, index) => sameValue(value, b[index]!))
+    );
+  }
+  return canonical(left) === canonical(right);
+}
+function sameFields(
+  expected: Record<string, WireValue>,
+  actual: Record<string, WireValue>,
+): boolean {
+  return (
+    Object.keys(expected).length === Object.keys(actual).length &&
+    Object.entries(expected).every(
+      ([key, value]) => !!actual[key] && sameValue(value, actual[key]!),
+    )
+  );
+}
+export function verifySavedRecord(
+  expected: WireDocument,
+  actual: WireDocument,
 ): void {
-  if (
-    after.errors ||
-    before.companyName !== after.companyName ||
-    after.path !==
-      (intent.recordId
-        ? `/tositteet/muokkaus/${intent.recordId}`
-        : "/tositteet/osto/luo")
-  )
-    throw new Error(
-      "Prepared form has errors or lost company/target identity.",
-    );
-  const oldSources = new Set(before.previews.map((preview) => preview.source));
-  if (
-    !before.previews.every((preview) =>
-      after.previews.some((next) => canonical(next) === canonical(preview)),
-    ) ||
-    after.previews.filter(
-      (preview) => !oldSources.has(preview.source) && preview.loaded,
-    ).length !== 1 ||
-    after.previews.length !== before.previews.length + 1
-  )
-    throw new Error(
-      "Expected one new loaded PDF original preview with existing previews preserved.",
-    );
-  if (intent.recordId) {
-    if (
-      canonical(before.fields) !== canonical(after.fields) ||
-      canonical(before.choices) !== canonical(after.choices)
-    )
-      throw new Error(
-        "Attachment preparation changed existing details or category controls.",
-      );
-  } else {
-    const get = (control: string): string | undefined =>
-      after.fields.find((field) => field.control === control && !field.disabled)
-        ?.value;
-    const date = intent.date!;
-    if (
-      get("pvm") !==
-        `${date.slice(8, 10)}.${date.slice(5, 7)}.${date.slice(0, 4)}` ||
-      minorUnits(get("summa")) !== minorUnits(intent.amount) ||
-      get("lisatiedot") !== (intent.note || "") ||
-      after.choices.filter((card) => card.selected).length !== 1 ||
-      !after.choices.some(
-        (card) =>
-          card.selected &&
-          card.text ===
-            (intent.paymentSource === "company"
-              ? "Yrityksen tililtä"
-              : "Omalla rahalla"),
-      )
-    )
-      throw new Error(
-        "Requested purchase fields or payment source failed readback.",
-      );
+  if (actual.name !== expected.name)
+    throw new Error("Saved receipt identity differs.");
+  // Processing can update bookkeeping metadata and mark an original as processed.
+  const mutable = new Set(["haku", "paivitetty", "paivitykset"]);
+  for (const key of new Set([
+    ...Object.keys(expected.fields),
+    ...Object.keys(actual.fields),
+  ])) {
+    if (mutable.has(key)) continue;
+    const value = expected.fields[key];
+    if (!value || !actual.fields[key])
+      throw new Error("Saved receipt has unexpected or missing fields.");
+    if (key === "alkuperaiset") {
+      const originals = (
+        value.mapValue as { fields: Record<string, WireValue> }
+      ).fields;
+      const observed =
+        (
+          actual.fields[key]?.mapValue as
+            | { fields?: Record<string, WireValue> }
+            | undefined
+        )?.fields || {};
+      if (Object.keys(originals).length !== Object.keys(observed).length)
+        throw new Error("Saved original inventory differs.");
+      for (const [id, original] of Object.entries(originals)) {
+        const fields = {
+          ...(original.mapValue as { fields: Record<string, WireValue> })
+            .fields,
+        };
+        const next = {
+          ...(
+            observed[id]?.mapValue as
+              | { fields?: Record<string, WireValue> }
+              | undefined
+          )?.fields,
+        };
+        // The backend owns kasitelty; it is not proof of rendering completion.
+        if (
+          typeof fields.kasitelty?.booleanValue !== "boolean" ||
+          typeof next.kasitelty?.booleanValue !== "boolean"
+        )
+          throw new Error("Saved original processing flag is malformed.");
+        delete fields.kasitelty;
+        delete next.kasitelty;
+        if (!sameFields(fields, next))
+          throw new Error("Saved original association differs.");
+      }
+    } else if (!actual.fields[key] || !sameValue(value, actual.fields[key]!))
+      throw new Error("Saved receipt fields or page associations differ.");
   }
 }
-
 export class ReceiptService {
   private readonly authorizations = new ReceiptAuthorizations();
   private active = false;
-  private cancelled = false;
-  private activeConfig: BridgeSession["optionalConfig"] = null;
-  private unresolvedDocument: string | null = null;
+  private controller: AbortController | null = null;
   constructor(
     private readonly session: BridgeSession,
     private readonly tabs: TabRegistry,
@@ -155,42 +227,7 @@ export class ReceiptService {
   }
   clear(): void {
     this.authorizations.clear();
-    this.cancelled = true;
-  }
-  private check(deadline: number): void {
-    if (
-      this.cancelled ||
-      !this.session.optionalConfig ||
-      this.activeConfig !== this.session.optionalConfig ||
-      Date.now() >= deadline
-    )
-      throw new Error(
-        "Receipt operation lifetime expired. Inspect Chrome; do not retry.",
-      );
-  }
-  private async pin(tabId: number): Promise<Pin> {
-    const results = await chrome.scripting.executeScript({
-      target: { tabId },
-      world: "MAIN",
-      func: () => ({ path: location.pathname, origin: location.origin }),
-    });
-    const result = results[0];
-    if (
-      !result?.documentId ||
-      result.result?.origin !== "https://lemonaid.lemontree.fi"
-    )
-      throw new Error("Receipt tab identity is unavailable.");
-    return { tabId, documentId: result.documentId, path: result.result.path };
-  }
-  private async snapshot(
-    pin: Pin,
-    intent: ReceiptIntent,
-  ): Promise<ReceiptSnapshot> {
-    const auth = await this.tabs.requestAuth(pin.tabId, pin.documentId);
-    return (await this.api.receiptPreparationSnapshot(
-      auth,
-      intent,
-    )) as unknown as ReceiptSnapshot;
+    this.controller?.abort();
   }
   async run(
     action: string,
@@ -201,68 +238,127 @@ export class ReceiptService {
     if (this.active)
       throw new Error("Another receipt operation is unresolved.");
     this.active = true;
-    this.cancelled = false;
-    this.activeConfig = this.session.optionalConfig;
+    this.controller = new AbortController();
+    const signal = this.controller.signal;
+    const config = this.session.optionalConfig;
     const deadline = Math.min(operationDeadline, Date.now() + 90_000);
-    let watch: UploadWatch | null = null;
-    let pin: Pin | null = null;
-    let uploaded = false;
-    try {
-      if (!["receipts.prepare", "receipts.attachment.prepare"].includes(action))
-        throw new Error("Unsupported receipt action.");
-      const attachment = action === "receipts.attachment.prepare";
+    const timer = setTimeout(
+      () => this.controller?.abort(),
+      Math.max(0, deadline - Date.now()),
+    );
+    let journal: Journal | null = null;
+    let journalPersisted = false;
+    let uploadStarted = false;
+    const persist = async (): Promise<void> => {
+      try {
+        await chrome.storage.local.set({ [journalKey]: journal });
+        journalPersisted = true;
+      } catch {
+        throw new Error(
+          "Receipt journal persistence failed; no further requests permitted.",
+        );
+      }
+    };
+    const attachment = action === "receipts.attach";
+    const check = (): void => {
+      if (
+        signal.aborted ||
+        Date.now() >= deadline ||
+        !config ||
+        config !== this.session.optionalConfig
+      )
+        throw new Error("Receipt operation lifetime ended.");
       this.session.requireCapabilities(
         "receipts.read",
         attachment ? "receipts.attachments.write" : "receipts.write",
       );
+    };
+    try {
+      if (!["receipts.create", "receipts.attach"].includes(action))
+        throw new Error("Unsupported receipt action.");
+      check();
       const intent = validateReceiptIntent(params, attachment);
-      pin = await this.pin(this.tabs.receiptTab());
-      if (pin.documentId === this.unresolvedDocument)
-        throw new Error(
-          "A previous preparation is unresolved in this document. Inspect the unsaved form and reload manually before another operation.",
-        );
-      const snapshot = await this.snapshot(pin, intent);
-      this.check(deadline);
-      let uploadBaseline: ReceiptDomSnapshot | null = null;
-      const dom = async (
-        command: "inspect" | "edit" | "upload" | "fields",
-        path: string,
-        encoded?: string,
-      ): Promise<ReceiptDomSnapshot> => {
-        this.check(deadline);
-        const results = await chrome.scripting.executeScript({
-          target: { tabId: pin!.tabId, documentIds: [pin!.documentId] },
+      const tabId = this.tabs.receiptTab();
+      const pin = (
+        await chrome.scripting.executeScript({
+          target: { tabId },
           world: "MAIN",
-          func: receiptDomInMainWorld,
-          args: [
-            {
-              command,
-              company: snapshot.company,
-              path,
-              deadline,
-              watchId: watch?.id || null,
-              intent,
-              ...(encoded ? { encoded } : {}),
-              ...(command === "upload" && uploadBaseline
-                ? { baseline: uploadBaseline }
-                : {}),
-            },
-          ],
-        });
-        if (!results[0]?.result)
-          throw new Error("Receipt form lost its pinned document.");
-        return results[0].result;
+          func: () => location.origin,
+        })
+      )[0];
+      if (!pin?.documentId || pin.result !== "https://lemonaid.lemontree.fi")
+        throw new Error("Pinned authentication document unavailable.");
+      const readScope = async (): Promise<{
+        auth: Awaited<ReturnType<TabRegistry["requestAuth"]>>;
+        snapshot: ReceiptSnapshot;
+      }> => {
+        check();
+        let auth: Awaited<ReturnType<TabRegistry["requestAuth"]>>;
+        let snapshot: ReceiptSnapshot;
+        try {
+          auth = await this.tabs.requestAuth(tabId, pin.documentId);
+          snapshot = (await this.api.receiptSaveSnapshot(
+            auth,
+            intent,
+          )) as unknown as ReceiptSnapshot;
+        } catch {
+          throw new Error(
+            "Pinned receipt company, target or complete duplicate inventory could not be verified. Overrides cannot bypass this refusal.",
+          );
+        }
+        check();
+        return { auth, snapshot };
       };
-      await dom("inspect", pin.path);
+      const { auth, snapshot } = await readScope();
+      const transport = new ReceiptTransport(auth, signal);
+      let stored: unknown;
+      try {
+        stored = (await chrome.storage.local.get(journalKey))[journalKey];
+      } catch {
+        throw new Error(
+          "Receipt journal could not be read; uploads remain blocked.",
+        );
+      }
+      const previous =
+        stored === undefined ? undefined : validateJournal(stored);
+      if (previous) {
+        if (canonical(previous.company) !== canonical(snapshot.company))
+          throw new Error(
+            `Unresolved receipt operation ${previous.id} belongs to another scope. No upload permitted.`,
+          );
+        if (
+          previous.phase === "commit-started" ||
+          previous.phase === "commit-acknowledged"
+        ) {
+          try {
+            await this.verify(transport, previous.plan);
+            check();
+            await chrome.storage.local.remove(journalKey);
+            return this.result(
+              previous,
+              true,
+              "Reconciled a previous save by readback. This requested operation was not executed.",
+              true,
+            );
+          } catch {
+            /* Readback failure must retain the persistent fence. */
+          }
+        }
+        return this.result(
+          previous,
+          previous.receiptCommitted,
+          "Unresolved previous operation blocks new uploads. Inspect the exact IDs manually; do not repeat the write.",
+        );
+      }
       const assessment = assessReceipt(intent, snapshot);
-      if (!intent.confirmed) {
-        const token = assessment.blockers.length
-          ? null
-          : this.authorizations.issue(intent, snapshot, pin.tabId);
+      // Build before authorization to reject unsupported data without storage effects.
+      const ids = this.ids(intent.recordId, snapshot);
+      const plan = buildReceiptCommit(intent, snapshot, ids);
+      if (!intent.confirmed)
         return {
           dryRun: true,
-          prepared: false,
           saved: false,
+          originalUploaded: false,
           file: intent.file,
           company: snapshot.company,
           purchase: attachment
@@ -272,239 +368,197 @@ export class ReceiptService {
                 amount: intent.amount,
                 paymentSource: intent.paymentSource,
                 note: intent.note,
+                vatDefault: snapshot.vatDefault,
+                timeZone: snapshot.timeZone,
               },
-          target: snapshot.record
-            ? {
-                id: snapshot.record.id,
-                category: snapshot.category,
-                date: snapshot.record.fields.localPvm,
-                amount:
-                  snapshot.record.fields.sum ?? snapshot.record.fields.summa,
-                paymentSource: snapshot.record.fields.maksutapa,
-                payee:
-                  snapshot.record.fields.w || snapshot.record.fields.el || null,
-                note: snapshot.record.fields.selite || null,
-                originals: snapshot.record.fields.alkuperaiset || {},
-                record: snapshot.record,
-              }
-            : null,
-          category: snapshot.category || "purchase",
+          target: snapshot.record || null,
           duplicateSearchComplete: attachment ? null : true,
           duplicates: assessment.duplicates,
           blockers: assessment.blockers,
-          authorization: token,
+          authorization: assessment.blockers.length
+            ? null
+            : this.authorizations.issue(intent, snapshot, tabId),
           sideEffects: receiptSideEffects,
-          next: "Review the local PDF and these exact details. Repeat unchanged with --yes --authorization TOKEN. Changed override flags require a fresh preview.",
+          next: "Review the local PDF and exact details, then repeat unchanged with --yes --authorization TOKEN to upload AND save.",
         };
-      }
-      this.authorizations.consume(intent, snapshot, pin.tabId);
+      this.authorizations.consume(intent, snapshot, tabId);
       if (assessment.blockers.length)
         throw new Error(assessment.blockers.join(" "));
       if (!bytes || bytes.length !== intent.file.size)
-        throw new Error("Authorized PDF transfer is missing.");
-      const digest = await crypto.subtle.digest(
-        "SHA-256",
-        new Uint8Array(bytes),
+        throw new Error("Authorized PDF transfer missing.");
+      const digest = new Uint8Array(
+        await crypto.subtle.digest("SHA-256", new Uint8Array(bytes)),
       );
       if (
-        Array.from(new Uint8Array(digest), (byte) =>
-          byte.toString(16).padStart(2, "0"),
-        ).join("") !== intent.file.sha256
+        Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join(
+          "",
+        ) !== intent.file.sha256
       )
+        throw new Error("Authorized PDF bytes changed.");
+      const rechecked = await readScope();
+      if (canonical(rechecked.snapshot) !== canonical(snapshot))
         throw new Error(
-          "Authorized PDF checksum changed before browser preparation.",
+          "Company, target or duplicate inventory changed before upload.",
         );
-      if (/\/luo$|\/muokkaus\//.test(pin.path))
-        throw new Error(
-          "An unsaved form is already open. Inspect and leave it manually before preparing another PDF.",
-        );
-      const path = attachment
-        ? `/tositteet/osto/${intent.recordId}`
-        : "/tositteet/osto";
-      this.check(deadline);
-      await chrome.tabs.update(pin.tabId, {
-        url: `https://lemonaid.lemontree.fi${path}`,
-        active: true,
-      });
-      let opened = false;
-      while (Date.now() < deadline - 60_000) {
-        const next = await this.pin(pin.tabId);
-        if (next.path === path) {
-          pin = next;
-          try {
-            const state = await dom("inspect", path);
-            if (attachment ? state.editable : state.fileInputs === 1) {
-              opened = true;
-              break;
-            }
-          } catch {
-            /* Read-only polling permits the company menu to finish loading. */
-          }
-        }
-        await delay();
-      }
-      if (!opened)
-        throw new Error(
-          "Exact receipt route did not open. Missing, redirected, and locked targets are unsupported.",
-        );
-      if (attachment) {
-        await dom("edit", path);
-        pin.path = `/tositteet/muokkaus/${intent.recordId}`;
-        let editing = false;
-        while (Date.now() < deadline - 55_000) {
-          const current = await this.pin(pin.tabId);
-          if (current.documentId !== pin.documentId)
-            throw new Error(
-              "Edit navigation replaced the authorized document.",
-            );
-          if (current.path === pin.path) {
-            editing = true;
-            break;
-          }
-          await delay();
-        }
-        if (!editing)
-          throw new Error(
-            "Receipt is locked or the exact editor did not open.",
-          );
-      } else pin.path = path;
-      const baseline = await dom("inspect", pin.path);
-      uploadBaseline = baseline;
-      if (
-        baseline.fileInputs !== 1 ||
-        (attachment && baseline.previews.some((preview) => !preview.loaded))
-      )
-        throw new Error(
-          "The exact form or its existing originals are not ready.",
-        );
-      if (attachment) verifyAttachmentFields(baseline, snapshot);
-      else if (baseline.previews.length)
-        throw new Error(
-          "Purchase upload page has unexpected existing previews.",
-        );
-      const refreshed = await this.snapshot(pin, intent);
-      this.check(deadline);
-      if (canonical(refreshed) !== canonical(snapshot))
-        throw new Error(
-          "Company, target, or duplicate inventory changed before upload. Obtain a fresh preview.",
-        );
-      watch = {
+      assertReceiptAuthClaims(
+        auth,
+        snapshot.company.customerId,
+        snapshot.company.customerKey,
+      );
+      journal = {
         id: crypto.randomUUID(),
-        deadline,
-        customerId: snapshot.company.customerId,
-        folder: attachment ? String(snapshot.record!.fields.kuvakansio) : null,
-        originalIds: Object.keys(
-          (snapshot.record?.fields.alkuperaiset || {}) as object,
-        ),
-        file: intent.file,
-      };
-      await chrome.scripting.executeScript({
-        target: { tabId: pin.tabId, documentIds: [pin.documentId] },
-        world: "MAIN",
-        func: receiptObserverInMainWorld,
-        args: ["install", watch],
-      });
-      let binary = "";
-      for (let offset = 0; offset < bytes.length; offset += 8192)
-        binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
-      this.unresolvedDocument = pin.documentId;
-      uploaded = true;
-      await dom("upload", pin.path, btoa(binary));
-      const finalPath = attachment ? pin.path : "/tositteet/osto/luo";
-      let prepared: ReceiptDomSnapshot | null = null;
-      let filled = false;
-      while (Date.now() < deadline) {
-        const current = await this.pin(pin.tabId);
-        if (
-          current.documentId !== pin.documentId ||
-          ![pin.path, finalPath].includes(current.path)
-        )
-          throw new Error(
-            "Company or target navigation interrupted the upload.",
-          );
-        const observed = await chrome.scripting.executeScript({
-          target: { tabId: pin.tabId, documentIds: [pin.documentId] },
-          world: "MAIN",
-          func: receiptObserverInMainWorld,
-          args: ["status", watch],
-        });
-        const status = observed[0]?.result;
-        if (!status || status.error)
-          throw new Error(status?.error || "Upload observer disappeared.");
-        if (current.path === finalPath) {
-          let state = await dom("inspect", finalPath);
-          if (
-            status.complete &&
-            state.previews.length === baseline.previews.length + 1 &&
-            state.previews.every((preview) => preview.loaded)
-          ) {
-            if (!attachment && !filled) {
-              await dom("fields", finalPath);
-              filled = true;
-              await delay();
-              state = await dom("inspect", finalPath);
-            }
-            verifyPreparedDom(intent, baseline, state);
-            prepared = state;
-            break;
-          }
-        }
-        await delay();
-      }
-      if (!prepared)
-        throw new Error(
-          "Upload or PDF parsing did not complete before the deadline.",
-        );
-      const finalSnapshot = await this.snapshot(pin, intent);
-      this.check(deadline);
-      if (canonical(finalSnapshot) !== canonical(snapshot))
-        throw new Error(
-          "Company, target, or duplicate inventory changed during preparation.",
-        );
-      const readback = await dom("inspect", finalPath);
-      verifyPreparedDom(intent, baseline, readback);
-      const finalUpload = await chrome.scripting.executeScript({
-        target: { tabId: pin.tabId, documentIds: [pin.documentId] },
-        world: "MAIN",
-        func: receiptObserverInMainWorld,
-        args: ["status", watch],
-      });
-      if (!finalUpload[0]?.result?.complete || finalUpload[0].result.error)
-        throw new Error("Correlated upload completion was lost.");
-      return {
-        prepared: true,
-        saved: false,
+        ids,
         company: snapshot.company,
-        recordId: intent.recordId,
-        file: intent.file,
-        path: finalPath,
-        fields: readback.fields,
-        storageUploadCompleted: true,
-        newOriginalId: finalUpload[0].result.objectName
-          ?.split("/")
-          .at(-1)
-          ?.replace(/\.pdf$/i, ""),
-        sideEffects: receiptSideEffects,
-        next: "Inspect the PDF and all details in Chrome. Save manually only if correct.",
+        sha256: intent.file.sha256,
+        binding: intentBinding(intent),
+        phase: "upload-started",
+        plan,
+        originalUploaded: null,
+        receiptCommitted: false,
       };
-    } catch (error) {
-      throw new Error(
-        `${error instanceof Error ? error.message : "Receipt preparation failed."}${uploaded ? ` Upload may have reached storage. ${receiptSideEffects}` : " No bridge upload was attempted."}`,
+      await persist();
+      check();
+      uploadStarted = true;
+      await transport.upload(
+        `${snapshot.company.customerId}/${ids.folder}/${ids.original}.pdf`,
+        intent.file,
+        bytes,
       );
-    } finally {
-      if (watch && pin) {
-        try {
-          await chrome.scripting.executeScript({
-            target: { tabId: pin.tabId, documentIds: [pin.documentId] },
-            world: "MAIN",
-            func: receiptObserverInMainWorld,
-            args: ["stop", watch],
-          });
-        } catch {
-          /* Navigation destroys the document-scoped observer. */
+      journal.originalUploaded = true;
+      journal.phase = "uploaded";
+      await persist();
+      const beforeCommit = await readScope();
+      if (canonical(beforeCommit.snapshot) !== canonical(snapshot))
+        throw new Error(
+          "Company, target or duplicate inventory changed after upload. Receipt not submitted.",
+        );
+      assertReceiptAuthClaims(
+        auth,
+        snapshot.company.customerId,
+        snapshot.company.customerKey,
+      );
+      journal.phase = "commit-started";
+      journal.receiptCommitted = null;
+      await persist();
+      check();
+      try {
+        await transport.commit(plan.writes);
+      } catch (error) {
+        if (error instanceof ReceiptHttpError && error.definitelyRejected) {
+          journal.phase = "commit-rejected";
+          journal.receiptCommitted = false;
+          await persist();
         }
+        throw error;
       }
+      journal.phase = "commit-acknowledged";
+      journal.receiptCommitted = true;
+      await persist();
+      await this.verify(transport, plan);
+      check();
+      await chrome.storage.local.remove(journalKey);
+      return this.result(
+        journal,
+        true,
+        "Receipt saved. Backend rendering/processing remains unverified.",
+        true,
+      );
+    } catch (error) {
+      if (journal && !uploadStarted) journal.originalUploaded = false;
+      if (journal)
+        return {
+          ...this.result(
+            journal,
+            journal.receiptCommitted,
+            journalPersisted
+              ? "Partial or uncertain operation. Persistent fence retained; no automatic retry."
+              : "No upload or save attempted. Journal could not be persisted; obtain a fresh preview.",
+          ),
+          journalPersisted,
+          error:
+            error instanceof Error
+              ? error.message
+              : "Receipt operation failed.",
+        };
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      this.controller = null;
       this.active = false;
     }
+  }
+  private ids(recordId: string | null, snapshot: ReceiptSnapshot): ReceiptIds {
+    const alphabet =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    const id = (): string => {
+      let result = "";
+      while (result.length < 20)
+        for (const byte of crypto.getRandomValues(new Uint8Array(40)))
+          if (byte < 248 && result.length < 20) result += alphabet[byte % 62];
+      return result;
+    };
+    const originals = Object.keys(
+      (snapshot.record?.fields.alkuperaiset as object) || {},
+    );
+    let original = "";
+    for (let attempt = 0; attempt < 256; attempt++) {
+      const candidate = id();
+      if (originals.every((old) => old.localeCompare(candidate) < 0)) {
+        original = candidate;
+        break;
+      }
+    }
+    if (!original)
+      throw new Error(
+        "Cannot allocate a source-compatible additive original ordering.",
+      );
+    const pushAlphabet =
+      "-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz";
+    let time = Date.now();
+    let folder = "";
+    for (let i = 0; i < 8; i++) {
+      folder = pushAlphabet[time % 64] + folder;
+      time = Math.floor(time / 64);
+    }
+    for (const byte of crypto.getRandomValues(new Uint8Array(12)))
+      folder += pushAlphabet[byte % 64];
+    return {
+      receipt: recordId || id(),
+      original,
+      folder: recordId ? String(snapshot.record!.fields.kuvakansio) : folder,
+      history: id(),
+    };
+  }
+  private async verify(transport: ReceiptTransport, plan: Plan): Promise<void> {
+    verifySavedRecord(plan.expected, await transport.get(plan.expected.name));
+    const history = await transport.get(plan.history.name);
+    if (!sameFields(plan.history.fields, history.fields))
+      throw new Error("Authoritative receipt history differs.");
+    if (plan.mapping) {
+      const mapping = await transport.get(plan.mapping.name);
+      if (!sameFields(plan.mapping.fields, mapping.fields))
+        throw new Error("Receipt folder mapping differs.");
+    }
+  }
+  private result(
+    journal: Journal,
+    committed: boolean | null,
+    next: string,
+    verified = false,
+  ): Record<string, unknown> {
+    return {
+      saved: verified ? true : committed === false ? false : null,
+      originalUploaded: journal.originalUploaded,
+      receiptCommitted: committed,
+      processingVerified: false,
+      processingStatus: "unknown",
+      operationId: journal.id,
+      recordId: journal.ids.receipt,
+      originalId: journal.ids.original,
+      historyId: journal.ids.history,
+      company: journal.company,
+      sideEffects: receiptSideEffects,
+      next,
+    };
   }
 }

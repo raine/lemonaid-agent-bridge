@@ -43,7 +43,7 @@ pub async fn send(
 ) -> Result<()> {
     match &request.action {
         Action::HostRestart(_) => bail!("Host restart must be handled by the runtime."),
-        Action::ReceiptPrepare(params) | Action::ReceiptAttachmentPrepare(params) => {
+        Action::ReceiptCreate(params) | Action::ReceiptAttach(params) => {
             return super::receipt::send(
                 &request.id,
                 request.action.name(),

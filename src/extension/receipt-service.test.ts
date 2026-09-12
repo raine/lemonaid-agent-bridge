@@ -1,382 +1,440 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { receiptIntent, receiptSnapshot } from "./receipt-fixtures.js";
 import { ReceiptService } from "./receipt-service.js";
-import {
-  receiptDomInMainWorld,
-  type ReceiptDomRequest,
-  type ReceiptDomSnapshot,
-} from "./receipt-dom.js";
-import { receiptObserverInMainWorld } from "./receipt-observer.js";
-import type { ReceiptIntent, ReceiptSnapshot } from "./receipt-policy.js";
-import type { BridgeSession } from "./session.js";
+import { decodeFirestoreValue, type LemonaidApi } from "./lemonaid-api.js";
 import type { TabRegistry } from "./tab-registry.js";
-import type { LemonaidApi } from "./lemonaid-api.js";
+import type { StaticBridgeConfig } from "./background-types.js";
+import { BridgeSession } from "./session.js";
+import { buildReceiptCommit, type WireDocument } from "./receipt-record.js";
 
+const originalFetch = globalThis.fetch;
 const originalChrome = globalThis.chrome;
-const originalNow = Date.now;
 afterEach(() => {
+  globalThis.fetch = originalFetch;
   globalThis.chrome = originalChrome;
-  Date.now = originalNow;
 });
-
 function harness(attachment = false) {
-  const bytes = new TextEncoder().encode(
-    "%PDF-1.4 synthetic structural fixture",
-  );
-  const today = new Date().toISOString().slice(0, 10);
-  const intent: ReceiptIntent = {
-    date: attachment ? null : today,
-    amount: attachment ? null : "1,23",
-    paymentSource: attachment ? null : "company",
-    note: attachment ? null : "purchase note",
-    recordId: attachment ? "receipt-1" : null,
-    confirmed: false,
-    authorization: null,
-    allowDuplicate: false,
-    allowExistingAttachments: attachment,
-    file: {
-      fileName: "synthetic.pdf",
-      size: bytes.length,
-      sha256: createHash("sha256").update(bytes).digest("hex"),
-      md5: createHash("md5").update(bytes).digest("base64"),
-    },
-  };
-  const snapshot: ReceiptSnapshot = {
-    company: {
+  const config = {
+    nativeProtocolVersion: 2,
+    extensionBuildId: "a".repeat(64),
+  } as StaticBridgeConfig;
+  const session = new BridgeSession(config);
+  session.configure(
+    {
       businessId: "1234567-8",
-      customerId: "customer-1",
-      customerKey: "key-1",
-      companyName: "Example Oy",
+      capabilities: [
+        "receipts.read",
+        "receipts.write",
+        "receipts.attachments.write",
+      ],
+      extensionBuildId: config.extensionBuildId,
+      maxFileBytes: 25 * 1024 * 1024,
+      maxDownloadBytes: 1024,
     },
-    ...(attachment
-      ? {
-          category: "purchase-invoice",
-          record: {
-            id: "receipt-1",
-            fields: {
-              localPvm: { year: 2026, month: 9, day: 12 },
-              sum: 1.23,
-              maksutapa: 1,
-              selite: "preserve note",
-              kuvakansio: "folder-1",
-              alkuperaiset: { old: { avain: "old" } },
-              kuvat: {
-                oldPage: { alkuperaisenAvain: "old", poistettu: false },
-              },
-            },
-          },
-        }
-      : { complete: true, queriedMonths: 1, records: [] }),
+    2,
+    "0.1.2",
+  );
+  const bytes = new TextEncoder().encode("%PDF-offline synthetic transfer");
+  const intent = receiptIntent();
+  intent.file.size = bytes.length;
+  intent.file.sha256 = createHash("sha256").update(bytes).digest("hex");
+  intent.file.md5 = createHash("md5").update(bytes).digest("base64");
+  const snapshot = receiptSnapshot();
+  if (attachment) {
+    const base = buildReceiptCommit(intent, snapshot, {
+      receipt: "existing-1",
+      original: "AAAAAAAAAAAAAAAAAAAA",
+      folder: "folder-1",
+      history: "old-history",
+    });
+    snapshot.rawRecord = {
+      ...base.expected,
+      updateTime: "2026-09-12T09:00:00Z",
+    };
+    snapshot.record = {
+      id: "existing-1",
+      fields: Object.fromEntries(
+        Object.entries(base.expected.fields).map(([key, value]) => [
+          key,
+          decodeFirestoreValue(value),
+        ]),
+      ),
+    };
+    snapshot.category = "purchase";
+    intent.recordId = "existing-1";
+    intent.date = null;
+    intent.amount = null;
+    intent.paymentSource = null;
+    intent.note = null;
+    intent.allowExistingAttachments = true;
+  }
+
+  const auth = {
+    uid: "user-1",
+    token: `x.${btoa(JSON.stringify({ sub: "user-1", clientid: "customer-1", asiakasavain: "key-1", exp: Date.now() / 1000 + 3600 }))}.secret`,
+    appCheckToken: null,
+    mainScript: "main.js",
   };
-  const events: string[] = [];
-  const authPins: { tabId: number; documentId: string }[] = [];
-  let path = "/tositteet/osto";
-  let documentId = "initial-document";
-  let generation = 0;
-  let uploaded = false;
-  let filled = false;
-  let snapshotCalls = 0;
-  let onSnapshot: ((call: number) => Promise<void> | void) | null = null;
-  let onUpload: (() => void) | null = null;
-  let visibleCompany = true;
-  let complete = true;
-  let parseError = false;
-  let redirect = false;
-  let targetChanged = false;
-  let wrongDocument = false;
-  let clock = originalNow();
-  const state = (): ReceiptDomSnapshot => ({
-    path,
-    companyName: "Example Oy",
-    errors: parseError,
-    fileInputs: 1,
-    editable: true,
-    fields: attachment
-      ? [
-          { control: "tositteenPvm", value: "12.09.2026", disabled: false },
-          { control: "summa", value: "1,23", disabled: false },
-          { control: "lisatiedot", value: "preserve note", disabled: false },
-        ]
-      : filled
-        ? [
-            {
-              control: "pvm",
-              value: `${today.slice(8, 10)}.${today.slice(5, 7)}.${today.slice(0, 4)}`,
-              disabled: false,
-            },
-            { control: "summa", value: "1,23", disabled: false },
-            { control: "lisatiedot", value: "purchase note", disabled: false },
-          ]
-        : [],
-    choices:
-      attachment || filled
-        ? [{ text: "Yrityksen tililtä", selected: true }]
-        : [],
-    previews: [
-      ...(attachment && path.includes("muokkaus")
-        ? [{ source: "blob:old", loaded: true, pages: "1 / 2" }]
-        : []),
-      ...(uploaded && !parseError
-        ? [{ source: "blob:new", loaded: true, pages: "1 / 2" }]
-        : []),
-    ],
-  });
+  const storage: Record<string, unknown> = {};
+  const documents = new Map<string, WireDocument>();
+  const calls: { url: string; init: RequestInit }[] = [];
+  let snapshots = 0;
+  const controls = {
+    failUpload: false,
+    loseCommit: false,
+    wrongReadback: false,
+    commitRejected: false,
+    historyIntegerMismatch: false,
+    changeAfterUpload: false,
+    failJournal: false,
+    holdUpload: false,
+    release: (() => {}) as () => void,
+  };
   globalThis.chrome = {
     scripting: {
-      executeScript: async (request: {
-        func: unknown;
-        args?: unknown[];
-        target: { tabId: number; documentIds?: string[] };
-      }) => {
-        if (
-          request.target.documentIds &&
-          request.target.documentIds[0] !== documentId
-        )
-          throw new Error("Document mismatch");
-        if (request.func === receiptDomInMainWorld) {
-          const args = request.args![0] as ReceiptDomRequest;
-          events.push(args.command);
-          if (!visibleCompany) throw new Error("Visible company mismatch");
-          if (args.path !== path) throw new Error("Exact route mismatch");
-          if (args.command === "edit")
-            path = `/tositteet/muokkaus/${intent.recordId}`;
-          if (args.command === "upload") {
-            uploaded = true;
-            if (!attachment) path = "/tositteet/osto/luo";
-            onUpload?.();
-          }
-          if (args.command === "fields") filled = true;
-          return [{ documentId, result: state() }];
-        }
-        if (request.func === receiptObserverInMainWorld) {
-          events.push(`observer:${String(request.args![0])}`);
-          return [
-            {
-              documentId,
-              result: {
-                complete: uploaded && complete,
-                error: null,
-                objectName: uploaded ? "customer-1/folder-1/new.pdf" : null,
-              },
-            },
-          ];
-        }
-        if (wrongDocument && uploaded) documentId = "unexpected-document";
-        return [
-          {
-            documentId,
-            result: { path, origin: "https://lemonaid.lemontree.fi" },
-          },
-        ];
-      },
+      executeScript: async () => [
+        { documentId: "doc-1", result: "https://lemonaid.lemontree.fi" },
+      ],
     },
-    tabs: {
-      update: async () => {
-        events.push("navigate");
-        documentId = `prepared-document-${++generation}`;
-        path =
-          attachment && !redirect
-            ? `/tositteet/osto/${intent.recordId}`
-            : "/tositteet/osto";
-        if (redirect) clock += 31_000;
+    storage: {
+      local: {
+        get: async () => structuredClone(storage),
+        set: async (data: Record<string, unknown>) => {
+          if (controls.failJournal) throw new Error("Journal unavailable");
+          Object.assign(storage, structuredClone(data));
+        },
+        remove: async (key: string) => {
+          delete storage[key];
+        },
       },
     },
   } as unknown as typeof chrome;
-  const config = { businessId: "1234567-8" };
-  const session = {
-    optionalConfig: config,
-    requireCapabilities: (...caps: string[]) => {
-      events.push(`capabilities:${caps.join(",")}`);
-    },
-  } as unknown as BridgeSession;
   const tabs = {
-    receiptTab: () => 1,
-    requestAuth: async (tabId: number, doc: string) => {
-      authPins.push({ tabId, documentId: doc });
-      return {};
+    receiptTab: () => 7,
+    requestAuth: async (tab: number, document: string) => {
+      expect(tab).toBe(7);
+      expect(document).toBe("doc-1");
+      return auth;
     },
   } as unknown as TabRegistry;
   const api = {
-    receiptPreparationSnapshot: async () => {
-      snapshotCalls++;
-      await onSnapshot?.(snapshotCalls);
-      const value = structuredClone(snapshot);
-      if (targetChanged && snapshotCalls >= 4 && value.record)
-        value.record.fields.selite = "concurrent remote edit";
-      return value;
+    receiptSaveSnapshot: async () => {
+      snapshots++;
+      const copy = structuredClone(snapshot);
+      if (
+        controls.changeAfterUpload &&
+        calls.some((call) => call.url.includes("firebasestorage"))
+      )
+        copy.records = [{ id: "concurrent", fields: { sum: 1.23 } }];
+      return copy;
     },
   } as unknown as LemonaidApi;
-  Date.now = () => clock;
-  const service = new ReceiptService(session, tabs, api);
-  const action = attachment
-    ? "receipts.attachment.prepare"
-    : "receipts.prepare";
+  globalThis.fetch = (async (
+    input: string | URL | Request,
+    init: RequestInit = {},
+  ) => {
+    const url = input instanceof Request ? input.url : String(input);
+    calls.push({ url, init });
+    expect(init.redirect).toBe("error");
+    expect(init.credentials).toBe("omit");
+    if (url.includes("firebasestorage")) {
+      expect(storage.receiptSaveOperation).toBeDefined();
+      expect(init.body).toBeInstanceOf(Blob);
+      const body = await (init.body as Blob).text();
+      expect(body).toContain(new TextDecoder().decode(bytes));
+      if (controls.holdUpload)
+        await new Promise<void>((resolve, reject) => {
+          controls.release = resolve;
+          init.signal?.addEventListener(
+            "abort",
+            () => reject(new Error("aborted")),
+            { once: true },
+          );
+        });
+      if (controls.failUpload) throw new Error("network failed");
+      return Response.json({
+        name: new URL(url).searchParams.get("name"),
+        bucket: "eu-lemonaid.appspot.com",
+        size: String(bytes.length),
+        md5Hash: intent.file.md5,
+        downloadTokens: "SECRET-DO-NOT-OUTPUT",
+      });
+    }
+    if (url.endsWith(":commit")) {
+      if (controls.commitRejected) return new Response("", { status: 409 });
+      const { writes } = JSON.parse(init.body as string) as {
+        writes: { update: WireDocument }[];
+      };
+      for (const write of writes)
+        documents.set(write.update.name, {
+          ...write.update,
+          updateTime: "2026-09-12T10:00:00Z",
+        });
+      if (controls.loseCommit) throw new Error("lost response");
+      return Response.json({
+        commitTime: "2026-09-12T10:00:00Z",
+        writeResults: writes.map(() => ({
+          updateTime: "2026-09-12T10:00:00Z",
+        })),
+      });
+    }
+    const name = url.split("/v1/")[1]!;
+    const document = structuredClone(documents.get(name));
+    if (!document) return new Response("", { status: 404 });
+    if (controls.historyIntegerMismatch && name.includes("/historia/"))
+      document.fields.paivitykset = {
+        mapValue: {
+          fields: {
+            audit: {
+              arrayValue: { values: [{ integerValue: "9007199254740993" }] },
+            },
+          },
+        },
+      };
+    if (controls.wrongReadback) document.fields.sum = { integerValue: "99" };
+    return Response.json(document);
+  }) as typeof fetch;
+  let service = new ReceiptService(session, tabs, api);
+  const run = (
+    value = intent,
+    data?: Uint8Array,
+  ): Promise<Record<string, unknown>> =>
+    service.run(
+      attachment ? "receipts.attach" : "receipts.create",
+      value as unknown as Record<string, unknown>,
+      data,
+    ) as Promise<Record<string, unknown>>;
+  const confirm = async () => {
+    const preview = await run();
+    return {
+      ...intent,
+      confirmed: true,
+      authorization: preview.authorization as string,
+    };
+  };
   return {
-    service,
     intent,
     bytes,
-    events,
-    authPins,
     snapshot,
-    set onSnapshot(value: typeof onSnapshot) {
-      onSnapshot = value;
+    session,
+    controls,
+    calls,
+    storage,
+    documents,
+    run,
+    confirm,
+    get snapshots() {
+      return snapshots;
     },
-    set onUpload(value: typeof onUpload) {
-      onUpload = value;
+    clear: () => service.clear(),
+    restart: () => {
+      service = new ReceiptService(session, tabs, api);
     },
-    set visibleCompany(value: boolean) {
-      visibleCompany = value;
-    },
-    set complete(value: boolean) {
-      complete = value;
-    },
-    set parseError(value: boolean) {
-      parseError = value;
-    },
-    set redirect(value: boolean) {
-      redirect = value;
-    },
-    set targetChanged(value: boolean) {
-      targetChanged = value;
-    },
-    set wrongDocument(value: boolean) {
-      wrongDocument = value;
-    },
-    advance: (ms: number) => {
-      clock += ms;
-    },
-    preview: () => service.run(action, { ...intent }),
-    prepare: (authorization: string, changes: Partial<ReceiptIntent> = {}) =>
-      service.run(
-        action,
-        { ...intent, confirmed: true, authorization, ...changes },
-        bytes,
-      ),
   };
 }
-async function authorize(h: ReturnType<typeof harness>): Promise<string> {
-  const preview = (await h.preview()) as { authorization: string };
-  return preview.authorization;
-}
 
-describe("offline extension receipt workflow", () => {
-  test.each([false, true])(
-    "previews without navigation, upload, edit, or field changes (attachment=%s)",
-    async (attachment) => {
-      const h = harness(attachment);
-      const preview = (await h.preview()) as {
-        dryRun: boolean;
-        saved: boolean;
-        authorization: string;
-      };
-      expect(preview.dryRun).toBe(true);
-      expect(preview.saved).toBe(false);
-      expect(preview.authorization).toBeTruthy();
-      expect(
-        h.events.filter((event) => !event.startsWith("capabilities:")),
-      ).toEqual(["inspect"]);
-      expect(h.authPins).toEqual([
-        { tabId: 1, documentId: "initial-document" },
-      ]);
-    },
-  );
-  test.each([false, true])(
-    "prepares through one visible upload with pinned auth and no save (attachment=%s)",
-    async (attachment) => {
-      const h = harness(attachment);
-      const token = await authorize(h);
-      const result = (await h.prepare(token)) as {
-        prepared: boolean;
-        saved: boolean;
-      };
-      expect(result.prepared).toBe(true);
-      expect(result.saved).toBe(false);
-      expect(h.events.filter((event) => event === "upload")).toHaveLength(1);
-      expect(h.events.filter((event) => event === "fields")).toHaveLength(
-        attachment ? 0 : 1,
-      );
-      expect(h.events).not.toContain("save");
-      expect(
-        h.authPins
-          .slice(2)
-          .every(
-            (pin) =>
-              pin.tabId === 1 && pin.documentId === "prepared-document-1",
-          ),
-      ).toBe(true);
-      expect(h.events.at(-1)).toBe("observer:stop");
-      await expect(h.preview()).rejects.toThrow("unresolved");
-    },
-  );
-  test("rejects an edited local file and company-menu mismatch before any upload", async () => {
+describe("request-based receipt saving without DOM", () => {
+  test("preview sends no PDF or write; authorized success requires exact receipt/history/mapping readbacks", async () => {
     const h = harness();
-    const token = await authorize(h);
-    await expect(
-      h.prepare(token, { file: { ...h.intent.file, sha256: "b".repeat(64) } }),
-    ).rejects.toThrow("changed");
-    h.visibleCompany = false;
-    await expect(h.preview()).rejects.toThrow("company");
-    expect(h.events).not.toContain("navigate");
-    expect(h.events).not.toContain("upload");
-  });
-  test("blocks overlap and fences delayed work after disconnect", async () => {
-    const h = harness();
-    let release: (() => void) | undefined;
-    h.onSnapshot = () =>
-      new Promise<void>((resolve) => {
-        release = resolve;
-      });
-    const pending = h.preview();
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(h.service.busy).toBe(true);
-    await expect(h.preview()).rejects.toThrow("unresolved");
-    h.service.clear();
-    release!();
-    await expect(pending).rejects.toThrow("lifetime");
-    expect(h.events).not.toContain("upload");
-    expect(h.events).not.toContain("navigate");
-  });
-  test("does not perform late mutations after authorization recheck stalls", async () => {
-    const h = harness();
-    const token = await authorize(h);
-    h.onSnapshot = (call) => {
-      if (call === 3) h.advance(100_000);
-    };
-    await expect(h.prepare(token)).rejects.toThrow("lifetime");
-    expect(h.events).not.toContain("upload");
-    expect(h.events).not.toContain("fields");
-  });
-  test("returns no success for stalled upload and does not retry", async () => {
-    const h = harness();
-    const token = await authorize(h);
-    h.complete = false;
-    h.onUpload = () => h.advance(100_000);
-    await expect(h.prepare(token)).rejects.toThrow(
-      "Upload may have reached storage",
+    const confirmed = await h.confirm();
+    expect(h.calls).toHaveLength(0);
+    expect(h.storage).toEqual({});
+    const result = await h.run(confirmed, h.bytes);
+    expect(result.saved).toBe(true);
+    expect(result.originalUploaded).toBe(true);
+    expect(result.receiptCommitted).toBe(true);
+    expect(result.processingVerified).toBe(false);
+    expect(h.calls.filter((call) => call.init.method === "POST")).toHaveLength(
+      2,
     );
-    expect(h.events.filter((event) => event === "upload")).toHaveLength(1);
-    expect(h.events).not.toContain("fields");
-    expect(h.events.at(-1)).toBe("observer:stop");
+    expect(h.calls.filter((call) => call.init.method !== "POST")).toHaveLength(
+      3,
+    );
+    expect(JSON.stringify(result)).not.toContain("SECRET");
+    expect(JSON.stringify(result)).not.toContain(".secret");
+    expect(h.storage).toEqual({});
+    await expect(h.run(confirmed, h.bytes)).rejects.toThrow("Preview expired");
   });
-  test("rejects silent target redirects without clicking another record or uploading", async () => {
+  test("hash mismatch and journal persistence failure prevent every consequential request", async () => {
+    const h = harness();
+    const confirmed = await h.confirm();
+    await expect(
+      h.run(confirmed, new Uint8Array(h.bytes.length)),
+    ).rejects.toThrow("bytes changed");
+    const next = await h.confirm();
+    h.controls.failJournal = true;
+    const failed = await h.run(next, h.bytes);
+    expect(failed.saved).toBe(false);
+    expect(h.calls).toHaveLength(0);
+  });
+  test("post-upload inventory race refuses commit and retains fence across restart", async () => {
+    const h = harness();
+    const confirmed = await h.confirm();
+    h.controls.changeAfterUpload = true;
+    const result = await h.run(confirmed, h.bytes);
+    expect(result.saved).toBe(false);
+    expect(result.originalUploaded).toBe(true);
+    expect(h.calls).toHaveLength(1);
+    h.restart();
+    const blocked = await h.run();
+    expect(blocked.saved).toBe(false);
+    expect(h.calls).toHaveLength(1);
+  });
+  test("lost commit acknowledgement is unknown then reconciled read-only without resubmission", async () => {
+    const h = harness();
+    const confirmed = await h.confirm();
+    h.controls.loseCommit = true;
+    const unknown = await h.run(confirmed, h.bytes);
+    expect(unknown.saved).toBeNull();
+    expect(unknown.receiptCommitted).toBeNull();
+    h.restart();
+    const reconciled = await h.run();
+    expect(reconciled.saved).toBe(true);
+    expect(h.calls.filter((call) => call.url.endsWith(":commit"))).toHaveLength(
+      1,
+    );
+    expect(
+      h.calls.filter((call) => call.url.includes("firebasestorage")),
+    ).toHaveLength(1);
+  });
+  test("acknowledged commit plus wrong readback never claims saved and retains fence", async () => {
+    const h = harness();
+    const confirmed = await h.confirm();
+    h.controls.wrongReadback = true;
+    const result = await h.run(confirmed, h.bytes);
+    expect(result.saved).toBeNull();
+    expect(result.receiptCommitted).toBe(true);
+    expect(h.storage.receiptSaveOperation).toBeDefined();
+  });
+  test("disconnect aborts stalled transfer and a new service cannot start another upload", async () => {
+    const h = harness();
+    const confirmed = await h.confirm();
+    h.controls.holdUpload = true;
+    const pending = h.run(confirmed, h.bytes);
+    while (!h.calls.length)
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    await expect(h.run()).rejects.toThrow("unresolved");
+    h.clear();
+    const result = await pending;
+    expect(result.saved).toBe(false);
+    expect(result.originalUploaded).toBeNull();
+    h.restart();
+    await h.run();
+    h.controls.release();
+    expect(h.calls).toHaveLength(1);
+  });
+  test("upload failure does not retry, commit or disclose credentials", async () => {
+    const h = harness();
+    const confirmed = await h.confirm();
+    h.controls.failUpload = true;
+    const result = await h.run(confirmed, h.bytes);
+    expect(result.saved).toBe(false);
+    expect(h.calls).toHaveLength(1);
+    expect(result.originalUploaded).toBeNull();
+  });
+  test("capability revocation before confirmation sends nothing", async () => {
+    const h = harness();
+    const confirmed = await h.confirm();
+    h.session.clear();
+    await expect(h.run(confirmed, h.bytes)).rejects.toThrow();
+    expect(h.calls).toHaveLength(0);
+  });
+});
+
+test("attachment saves only additive originals/pages with exact version and existing notes preserved", async () => {
+  const h = harness(true);
+  const original = structuredClone(h.snapshot.rawRecord!);
+  const confirmed = await h.confirm();
+  const result = await h.run(confirmed, h.bytes);
+  expect(result.saved).toBe(true);
+  const commit = h.calls.find((call) => call.url.endsWith(":commit"))!;
+  const body = JSON.parse(commit.init.body as string) as {
+    writes: {
+      update: WireDocument;
+      currentDocument: unknown;
+      updateMask?: { fieldPaths: string[] };
+    }[];
+  };
+  expect(body.writes).toHaveLength(3);
+  expect(body.writes[0]!.currentDocument).toEqual({
+    updateTime: original.updateTime,
+  });
+  expect(body.writes[0]!.updateMask!.fieldPaths).not.toContain("selite");
+  for (const key of [
+    "selite",
+    "sum",
+    "summa",
+    "type",
+    "maksutapa",
+    "pvm",
+    "localPvm",
+    "haku",
+  ])
+    expect(body.writes[0]!.update.fields[key]).toEqual(original.fields[key]);
+  expect(h.calls.filter((call) => call.init.method !== "POST")).toHaveLength(2);
+});
+
+test.each(["x", "m", "w", "b", "maksutiedot"])(
+  "workflow transition %s refuses attachment before upload",
+  async (key) => {
     const h = harness(true);
-    const token = await authorize(h);
-    h.redirect = true;
-    await expect(h.prepare(token)).rejects.toThrow("Exact receipt route");
-    expect(h.events).not.toContain("edit");
-    expect(h.events).not.toContain("upload");
-  });
-  test("rejects document replacement and concurrent remote edits after upload", async () => {
-    for (const cause of ["wrongDocument", "targetChanged"] as const) {
-      const h = harness(true);
-      const token = await authorize(h);
-      h[cause] = true;
-      await expect(h.prepare(token)).rejects.toThrow(
-        "Upload may have reached storage",
-      );
-      expect(h.events.filter((event) => event === "upload")).toHaveLength(1);
-    }
-  });
+    h.snapshot.record!.fields[key] = true;
+    await expect(h.run()).rejects.toThrow("workflow transition");
+    expect(h.calls).toHaveLength(0);
+  },
+);
+
+test("definite commit rejection is not saved and never resubmitted", async () => {
+  const h = harness(true);
+  const confirmed = await h.confirm();
+  h.controls.commitRejected = true;
+  const result = await h.run(confirmed, h.bytes);
+  expect(result.saved).toBe(false);
+  expect(result.receiptCommitted).toBe(false);
+  expect(result.originalUploaded).toBe(true);
+  h.restart();
+  const blocked = await h.run();
+  expect(blocked.saved).toBe(false);
+  expect(h.calls.filter((call) => call.url.endsWith(":commit"))).toHaveLength(
+    1,
+  );
+});
+
+test("malformed journal fails closed without disclosing its contents", async () => {
+  const h = harness();
+  h.storage.receiptSaveOperation = { id: "SECRET/session?token=secret" };
+  await expect(h.run()).rejects.toThrow("journal is malformed");
+  expect(h.calls).toHaveLength(0);
+});
+
+test("arbitrary transport diagnostics are not emitted", async () => {
+  const h = harness();
+  const confirmed = await h.confirm();
+  globalThis.fetch = (() =>
+    Promise.reject(
+      new Error("SECRET/session?token=secret PDF bytes Authorization"),
+    )) as unknown as typeof fetch;
+  const result = await h.run(confirmed, h.bytes);
+  expect(result.saved).toBe(false);
+  expect(JSON.stringify(result)).not.toContain("SECRET");
+});
+
+test("adjacent int64 difference in nested history refuses saved claim", async () => {
+  const h = harness(true);
+  h.snapshot.rawRecord!.fields.paivitykset = {
+    mapValue: {
+      fields: {
+        audit: {
+          arrayValue: { values: [{ integerValue: "9007199254740992" }] },
+        },
+      },
+    },
+  };
+  const confirmed = await h.confirm();
+  h.controls.historyIntegerMismatch = true;
+  const result = await h.run(confirmed, h.bytes);
+  expect(result.saved).toBeNull();
+  expect(result.receiptCommitted).toBe(true);
+  expect(h.storage.receiptSaveOperation).toBeDefined();
 });

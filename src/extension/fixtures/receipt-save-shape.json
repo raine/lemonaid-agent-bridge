@@ -1,0 +1,120 @@
+{
+  "create": [
+    {
+      "path": "kuitit/{id}/kuitit/{id}",
+      "fields": [
+        "alkuperaiset",
+        "alvVahennysoikeus",
+        "avain",
+        "haku",
+        "kayttajaUid",
+        "kuvakansio",
+        "kuvat",
+        "lahde",
+        "localPvm",
+        "maksutapa",
+        "p",
+        "paivitetty",
+        "paivitykset",
+        "poistettu",
+        "pvm",
+        "selite",
+        "sum",
+        "summa",
+        "tallennettuKannykassa",
+        "type",
+        "vastaanotettuPalvelimelle"
+      ]
+    },
+    {
+      "path": "kuitit/{id}/kuitit/{id}/historia/{id}",
+      "fields": [
+        "alkuperaiset",
+        "alvVahennysoikeus",
+        "avain",
+        "kayttajaUid",
+        "kuvakansio",
+        "kuvat",
+        "lahde",
+        "localPvm",
+        "maksutapa",
+        "p",
+        "paivitetty",
+        "paivitykset",
+        "poistettu",
+        "pvm",
+        "selite",
+        "sum",
+        "summa",
+        "tallennettuKannykassa",
+        "type",
+        "vastaanotettuPalvelimelle"
+      ]
+    },
+    {
+      "path": "avaimet/{id}/kuitit-realtimedb/{id}",
+      "fields": ["firestoreKey"]
+    },
+    {
+      "path": "tyojono/{id}/kuitti_web_1_pilvi/{id}",
+      "fields": ["created", "tosite", "uri"]
+    }
+  ],
+  "attach": [
+    {
+      "path": "kuitit/{id}/kuitit/{id}",
+      "fields": [
+        "alkuperaiset",
+        "alvVahennysoikeus",
+        "avain",
+        "haku",
+        "kayttajaUid",
+        "kuvakansio",
+        "kuvat",
+        "lahde",
+        "localPvm",
+        "maksutapa",
+        "p",
+        "paivitetty",
+        "paivitykset",
+        "poistettu",
+        "pvm",
+        "selite",
+        "sum",
+        "summa",
+        "tallennettuKannykassa",
+        "type",
+        "vastaanotettuPalvelimelle"
+      ]
+    },
+    {
+      "path": "kuitit/{id}/kuitit/{id}/historia/{id}",
+      "fields": [
+        "alkuperaiset",
+        "alvVahennysoikeus",
+        "avain",
+        "kayttajaUid",
+        "kuvakansio",
+        "kuvat",
+        "lahde",
+        "localPvm",
+        "maksutapa",
+        "p",
+        "paivitetty",
+        "paivitykset",
+        "poistettu",
+        "pvm",
+        "selite",
+        "sum",
+        "summa",
+        "tallennettuKannykassa",
+        "type",
+        "vastaanotettuPalvelimelle"
+      ]
+    },
+    {
+      "path": "tyojono/{id}/kuitti_web_1_pilvi/{id}",
+      "fields": ["created", "tosite", "uri"]
+    }
+  ]
+}

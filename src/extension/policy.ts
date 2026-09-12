@@ -1,10 +1,7 @@
 export const actionCapabilities = {
   doctor: [],
-  "receipts.prepare": ["receipts.read", "receipts.write"],
-  "receipts.attachment.prepare": [
-    "receipts.read",
-    "receipts.attachments.write",
-  ],
+  "receipts.create": ["receipts.read", "receipts.write"],
+  "receipts.attach": ["receipts.read", "receipts.attachments.write"],
   "profile.get": ["profile.read"],
   "accounting.status": ["accounting.read"],
   "receipts.list": ["receipts.read"],
