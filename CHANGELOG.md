@@ -3,6 +3,12 @@ title: Changelog
 description: Release notes for Lemonaid Agent Bridge.
 ---
 
+## Unreleased
+
+- Upload and save purchase PDF receipts or attach PDFs to existing purchase
+  receipts after preview and explicit approval, with duplicate and existing-file
+  checks. See [receipt saving](README.md#upload-and-save-purchase-receipts).
+
 ## v0.1.2 (2026-08-26)
 
 - Fix: Interactive `lemonaid install` prompts insert pasted text once.
