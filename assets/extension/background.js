@@ -1725,7 +1725,7 @@ Content-Type: application/pdf\r
         throw new Error("Receipt commit acknowledgement is incomplete.");
     }
     async get(name) {
-      if (!/^projects\/eu-lemonaid\/databases\/\(default\)\/documents\/(kuitit|avaimet)\/[A-Za-z0-9_/-]+$/.test(name))
+      if (!/^projects\/eu-lemonaid\/databases\/\(default\)\/documents\/kuitit\/[A-Za-z0-9_/-]+$/.test(name))
         throw new Error("Unscoped receipt readback path.");
       const response = await this.request(`https://firestore.googleapis.com/v1/${name}`, { headers: this.headers() });
       const result = await this.json(response);
@@ -2239,11 +2239,6 @@ Content-Type: application/pdf\r
       const history = await transport.get(plan.history.name);
       if (!sameFields(plan.history.fields, history.fields))
         throw new Error("Authoritative receipt history differs.");
-      if (plan.mapping) {
-        const mapping = await transport.get(plan.mapping.name);
-        if (!sameFields(plan.mapping.fields, mapping.fields))
-          throw new Error("Receipt folder mapping differs.");
-      }
     }
     result(journal, committed, next, verified = false) {
       return {

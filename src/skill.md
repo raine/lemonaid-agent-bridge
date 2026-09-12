@@ -149,8 +149,11 @@ signed-in Lemonaid tab connected for scoped authentication, not form control.
 5. Obtain explicit authorization to upload AND save the exact preview. Repeat
    unchanged with `--yes --authorization TOKEN_FROM_PREVIEW`. Tokens are
    single-use, expire after ten minutes and are lost on extension restart.
-6. Claim saved only for `saved: true`, which requires exact authoritative
-   receipt/history/mapping readback. Report backend processing as unverified:
+6. Claim saved only for `saved: true`, which requires exact readback of the
+   receipt and its new, operation-specific history document from the same atomic
+   batch. The creation folder mapping persists with them even when the commit
+   response was lost, so no independent GET is used; portal rules deny reading
+   `kuitit-realtimedb` mappings. Report backend processing as unverified:
    `processingVerified: false` does not prove rendered pages are ready.
 
 Purchase inputs require a valid local-calendar date in Chrome's timezone, a
@@ -166,9 +169,11 @@ page ordering are refused. Preserve existing accounting fields, notes, originals
 page associations and deletion flags. Do not add attachment note editing.
 
 Storage upload, receipt/history/mapping persistence and the processing job are
-consequential effects. Original bytes can remain if save fails. There are no
-automatic upload/write retries, deletes, invoice approvals or payment sends.
-Duplicate checks are not globally serializable across concurrent clients.
+consequential effects. The receipt, its new operation-specific history, the
+creation mapping and the job commit as one atomic batch. Original bytes can
+remain if save fails. There are no automatic upload/write retries, deletes,
+invoice approvals or payment sends. Duplicate checks are not globally
+serializable across concurrent clients.
 
 On failure, distinguish `originalUploaded`, `receiptCommitted` and `saved`.
 `null` means unknown, not false or success. A persistent journal blocks another

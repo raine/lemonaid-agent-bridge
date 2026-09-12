@@ -362,12 +362,15 @@ must permit adding pages without renumbering old pages.
 
 `originalUploaded: true` means storage acknowledged the exact object, byte count
 and checksum. `receiptCommitted: true` means the atomic receipt/history/job
-commit was acknowledged. `saved: true` additionally requires authoritative exact
-receipt, history and new-folder mapping readback. No page images are uploaded;
-Lemonaid's processing job owns rendering. `processingVerified: false` and
-`processingStatus: "unknown"` explicitly mean backend processing is unverified.
-Direct REST save acceptance has offline coverage, not live implementation
-acceptance verification.
+commit was acknowledged. `saved: true` requires exact readback of the receipt
+and its new, operation-specific history document written in the same atomic
+batch. The new-folder mapping for creation shares that batch, so it is persisted
+with them even when the commit response was lost; portal rules deny reading the
+`kuitit-realtimedb` mapping, so no mapping request is made. No page images are
+uploaded; Lemonaid's processing job owns rendering. `processingVerified: false`
+and `processingStatus: "unknown"` explicitly mean backend processing is
+unverified. Direct REST save acceptance has offline coverage, not live
+implementation acceptance verification.
 
 **Saving has server-side effects.** Authorization permits original storage,
 receipt/history writes, a folder mapping for creation, and a processing job.
@@ -377,12 +380,13 @@ retries uploads or writes and never rolls back by deleting anything.
 Failures distinguish `saved: false` (no receipt commit submitted or definitively
 rejected) from
 `saved: null` (unverified or ambiguous), with operation/receipt/original/history
-IDs. An acknowledged commit whose readback fails remains unverified, not a
-successful save claim. A persistent operation journal blocks new uploads after
-an uncertain or partial operation, including after restart. A subsequent preview
-can reconcile a submitted commit by read-only checks and reports that the newly
-requested operation was not executed. If reconciliation cannot prove the save,
-the fence remains. Inspect the exact IDs and contact the bridge maintainer;
+IDs. A commit whose exact receipt or operation-specific history readback fails
+remains unverified, not a successful save claim. A persistent operation journal
+blocks new uploads after an uncertain or partial operation, including after
+restart. A subsequent preview can reconcile a submitted commit by read-only
+checks and reports that the newly requested operation was not executed. If
+reconciliation cannot prove the save, the fence remains. Inspect the exact IDs
+and contact the bridge maintainer;
 do not clear the journal or repeat the write blindly.
 
 ## Prepare a bank statement

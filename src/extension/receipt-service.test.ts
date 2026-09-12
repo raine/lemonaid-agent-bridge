@@ -113,6 +113,8 @@ function harness(attachment = false) {
     failUpload: false,
     loseCommit: false,
     wrongReadback: false,
+    wrongHistory: false,
+    missingReceipt: false,
     commitRejected: false,
     historyIntegerMismatch: false,
     changeAfterUpload: false,
@@ -215,8 +217,19 @@ function harness(attachment = false) {
       });
     }
     const name = url.split("/v1/")[1]!;
+    // The portal forbids reading kuitit-realtimedb folder mappings. Any such
+    // request is a contract violation, never a readback the bridge depends on.
+    if (name.includes("/avaimet/")) return new Response("", { status: 403 });
+    if (
+      controls.missingReceipt &&
+      name.includes("/kuitit/") &&
+      !name.includes("/historia/")
+    )
+      return new Response("", { status: 404 });
     const document = structuredClone(documents.get(name));
     if (!document) return new Response("", { status: 404 });
+    if (controls.wrongHistory && name.includes("/historia/"))
+      document.fields.selite = { stringValue: "different-history" };
     if (controls.historyIntegerMismatch && name.includes("/historia/"))
       document.fields.paivitykset = {
         mapValue: {
@@ -270,7 +283,7 @@ function harness(attachment = false) {
 }
 
 describe("request-based receipt saving without DOM", () => {
-  test("preview sends no PDF or write; authorized success requires exact receipt/history/mapping readbacks", async () => {
+  test("preview sends no PDF or write; authorized success requires exact receipt/history readbacks from the atomic batch", async () => {
     const h = harness();
     const confirmed = await h.confirm();
     expect(h.calls).toHaveLength(0);
@@ -283,9 +296,13 @@ describe("request-based receipt saving without DOM", () => {
     expect(h.calls.filter((call) => call.init.method === "POST")).toHaveLength(
       2,
     );
+    // Only the exact receipt and its unique history are read back.
     expect(h.calls.filter((call) => call.init.method !== "POST")).toHaveLength(
-      3,
+      2,
     );
+    expect(
+      h.calls.filter((call) => call.url.includes("/avaimet/")),
+    ).toHaveLength(0);
     expect(JSON.stringify(result)).not.toContain("SECRET");
     expect(JSON.stringify(result)).not.toContain(".secret");
     expect(h.storage).toEqual({});
@@ -378,6 +395,65 @@ describe("request-based receipt saving without DOM", () => {
     expect(result.saved).toBeNull();
     expect(result.receiptCommitted).toBe(true);
     expect(h.storage.receiptSaveOperation).toBeDefined();
+  });
+  test("acknowledged commit reconciles read-only from receipt/history without resubmitting", async () => {
+    const h = harness();
+    const confirmed = await h.confirm();
+    h.controls.wrongReadback = true;
+    const result = await h.run(confirmed, h.bytes);
+    expect(result.saved).toBeNull();
+    expect(result.receiptCommitted).toBe(true);
+    const uploads = h.calls.filter((call) =>
+      call.url.includes("firebasestorage"),
+    ).length;
+    const commits = h.calls.filter((call) =>
+      call.url.endsWith(":commit"),
+    ).length;
+    h.controls.wrongReadback = false;
+    h.restart();
+    const reconciled = await h.run();
+    expect(reconciled.saved).toBe(true);
+    expect(reconciled.next).toContain("Reconciled a previous save by readback");
+    expect(h.storage).toEqual({});
+    expect(
+      h.calls.filter((call) => call.url.includes("firebasestorage")),
+    ).toHaveLength(uploads);
+    expect(h.calls.filter((call) => call.url.endsWith(":commit"))).toHaveLength(
+      commits,
+    );
+  });
+  test("missing receipt readback refuses a saved claim without clearing the fence", async () => {
+    const h = harness();
+    const confirmed = await h.confirm();
+    h.controls.missingReceipt = true;
+    const result = await h.run(confirmed, h.bytes);
+    expect(result.saved).toBeNull();
+    expect(result.receiptCommitted).toBe(true);
+    expect(h.storage.receiptSaveOperation).toBeDefined();
+    h.restart();
+    const retry = await h.run();
+    expect(retry.saved).toBeNull();
+    expect(h.calls.filter((call) => call.url.endsWith(":commit"))).toHaveLength(
+      1,
+    );
+    expect(
+      h.calls.filter((call) => call.url.includes("firebasestorage")),
+    ).toHaveLength(1);
+  });
+  test("mismatched unique history readback refuses a saved claim and retains the fence", async () => {
+    const h = harness();
+    const confirmed = await h.confirm();
+    h.controls.wrongHistory = true;
+    const result = await h.run(confirmed, h.bytes);
+    expect(result.saved).toBeNull();
+    expect(result.receiptCommitted).toBe(true);
+    expect(h.storage.receiptSaveOperation).toBeDefined();
+    h.restart();
+    const retry = await h.run();
+    expect(retry.saved).toBeNull();
+    expect(h.calls.filter((call) => call.url.endsWith(":commit"))).toHaveLength(
+      1,
+    );
   });
   test("disconnect aborts stalled transfer and a new service cannot start another upload", async () => {
     const h = harness();

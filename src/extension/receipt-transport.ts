@@ -103,8 +103,10 @@ export class ReceiptTransport {
       throw new Error("Receipt commit acknowledgement is incomplete.");
   }
   async get(name: string): Promise<WireDocument> {
+    // Only receipt and history documents are read back. The folder mapping is
+    // part of the same atomic commit but the portal denies reading it directly.
     if (
-      !/^projects\/eu-lemonaid\/databases\/\(default\)\/documents\/(kuitit|avaimet)\/[A-Za-z0-9_/-]+$/.test(
+      !/^projects\/eu-lemonaid\/databases\/\(default\)\/documents\/kuitit\/[A-Za-z0-9_/-]+$/.test(
         name,
       )
     )

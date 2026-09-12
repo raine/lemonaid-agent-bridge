@@ -743,15 +743,13 @@ export class ReceiptService {
     };
   }
   private async verify(transport: ReceiptTransport, plan: Plan): Promise<void> {
+    // The receipt and its new operation-specific history share one atomic batch
+    // with the creation mapping, so reading both back proves the mapping landed
+    // without a GET the portal forbids.
     verifySavedRecord(plan.expected, await transport.get(plan.expected.name));
     const history = await transport.get(plan.history.name);
     if (!sameFields(plan.history.fields, history.fields))
       throw new Error("Authoritative receipt history differs.");
-    if (plan.mapping) {
-      const mapping = await transport.get(plan.mapping.name);
-      if (!sameFields(plan.mapping.fields, mapping.fields))
-        throw new Error("Receipt folder mapping differs.");
-    }
   }
   private result(
     journal: Journal,
