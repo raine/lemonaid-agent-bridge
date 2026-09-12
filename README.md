@@ -4,9 +4,9 @@
 one Lemonaid company through your signed-in Chrome session. Credentials stay in
 Chrome, and the bridge only permits the capabilities and folders you approve.
 
-It can upload and save purchase PDF receipts and additive receipt attachments
-after explicit authorization. Bank statements still use Lemonaid's visible
-form and stop before Save.
+It can upload and save purchase PDF receipts and attach PDFs to existing
+purchase receipts after explicit authorization. Bank statement preparation uses
+Lemonaid's visible form and stops before Save.
 
 ## Requirements
 
@@ -105,23 +105,23 @@ lemonaid skill install --agent claude
 
 Each operation requires its capability to be enabled during setup.
 
-| Capability              | Allows                                                           |
-| ----------------------- | ---------------------------------------------------------------- |
-| `profile.read`          | Read the active user and company profile                         |
-| `accounting.read`       | Read monthly accounting status                                   |
-| `receipts.read`         | List and inspect receipts and related records                    |
-| `receipts.write`        | Upload and save a purchase receipt, with `receipts.read`         |
-| `receipts.attachments.write` | Upload and save an additive PDF attachment, with `receipts.read`          |
-| `invoices.read`         | List and inspect outgoing invoices                               |
-| `reports.read`          | Read bookkeeping reports and account details                     |
-| `documents.read`        | List company documents by fiscal year                            |
-| `payroll.read`          | List and inspect payroll records                                 |
-| `files.download`        | Download files when the matching read capability is also enabled |
-| `bank-statements.write` | Prepare a bank statement form without saving it                  |
+| Capability                   | Allows                                                           |
+| ---------------------------- | ---------------------------------------------------------------- |
+| `profile.read`               | Read the active user and company profile                         |
+| `accounting.read`            | Read monthly accounting status                                   |
+| `receipts.read`              | List and inspect receipts and related records                    |
+| `receipts.write`             | Upload and save a purchase receipt, with `receipts.read`         |
+| `receipts.attachments.write` | Attach a PDF to a purchase receipt, with `receipts.read`         |
+| `invoices.read`              | List and inspect outgoing invoices                               |
+| `reports.read`               | Read bookkeeping reports and account details                     |
+| `documents.read`             | List company documents by fiscal year                            |
+| `payroll.read`               | List and inspect payroll records                                 |
+| `files.download`             | Download files when the matching read capability is also enabled |
+| `bank-statements.write`      | Prepare a bank statement form without saving it                  |
 
-`files.download` requires an approved download folder.
-Each PDF upload capability requires an approved upload folder. Enabling
-`bank-statements.write` does not enable purchase receipt or attachment saving.
+`files.download` requires an approved download folder. Each PDF upload
+capability requires an approved upload folder. Enabling `bank-statements.write`
+does not enable purchase receipt or attachment saving.
 
 Inspect the active configuration with:
 
@@ -135,16 +135,16 @@ folders.
 
 ## Common commands
 
-| Task                      | Command                                                     |
-| ------------------------- | ----------------------------------------------------------- |
-| Bookkeeping archive sync  | `lemonaid sync --archive /absolute/archive/path`            |
-| Company profile           | `lemonaid profile`                                          |
-| Monthly accounting status | `lemonaid accounting status`                                |
-| Receipts                  | `lemonaid receipts list`, `get`, or `download`              |
-| Outgoing invoices         | `lemonaid invoices list`, `inventory`, `get`, or `download` |
-| Reports                   | `lemonaid reports get` or `download`                        |
-| Company documents         | `lemonaid documents list` or `download`                     |
-| Payroll                   | `lemonaid payroll inventory`, `get`, or `download`          |
+| Task                      | Command                                                            |
+| ------------------------- | ------------------------------------------------------------------ |
+| Bookkeeping archive sync  | `lemonaid sync --archive /absolute/archive/path`                   |
+| Company profile           | `lemonaid profile`                                                 |
+| Monthly accounting status | `lemonaid accounting status`                                       |
+| Receipts                  | `lemonaid receipts list`, `get`, `download`, `create`, or `attach` |
+| Outgoing invoices         | `lemonaid invoices list`, `inventory`, `get`, or `download`        |
+| Reports                   | `lemonaid reports get` or `download`                               |
+| Company documents         | `lemonaid documents list` or `download`                            |
+| Payroll                   | `lemonaid payroll inventory`, `get`, or `download`                 |
 
 For example:
 
@@ -297,11 +297,11 @@ file.
 
 ## Upload and save purchase receipts
 
-Enable `receipts.read` and `receipts.write` for creation, or
-`receipts.attachments.write` for attachments. Approve the PDF folder with
+Enable `receipts.read` plus `receipts.write` for creation, or `receipts.read`
+plus `receipts.attachments.write` for attachments. Approve the PDF folder with
 `lemonaid install --statement-folder /absolute/path/to/receipts` or
-`--upload-root`. Keep exactly one signed-in Lemonaid tab connected for
-company-scoped authentication. Receipt saving uses direct requests, not forms.
+`--upload-root`. Keep exactly one signed-in Lemonaid tab connected while using
+these commands.
 
 Start with a read-only preview:
 
@@ -312,46 +312,44 @@ lemonaid receipts create \
   --note "Office supplies"
 ```
 
-Use `--payment-source company` for company funds. Amounts must be positive,
-at most 999999.99, with at most two decimal places using a point or comma.
-Dates must be valid calendar dates within 48 months into the past and 12 months
-into the future. Calendar dates use Chrome's local timezone. PDFs require a
-`.pdf` extension, fit the approved size limit (maximum 25 MiB), and pass the
-local resource-limited parser with 1 to 100 pages. Encrypted and interactive
-PDFs, unsupported page trees and malformed content are refused before upload.
-Local parsing does not guarantee subsequent server rendering. The parser child
-has an 8-second CPU limit, 12-second parent timeout, and 512 MiB live Rust-heap
-allocation budget. That budget is not an RSS limit or a security sandbox.
+Use `--payment-source company` for company funds. The note is optional. The
+preview parses the local PDF and checks the configured company and receipt
+inventory without uploading or saving. Review the file checksum and page count,
+company, purchase details, VAT default, and any duplicate matches.
 
-The file worker has a **45-second total budget**, including approved-folder
-checks, reading the PDF, parsing it, sending chunks to Chrome and the final file
-identity check. Slow Chrome output can exhaust this budget even if the PDF opens
-quickly. On expiry, the transfer cannot complete. Chrome does not authorize or
-start a server upload without the final transfer-completion message
-(`receipt_end`), even if it has already received PDF chunks.
+To authorize both upload and save, add
+`--yes --authorization TOKEN_FROM_PREVIEW` to the unchanged command.
+The token is single-use, expires
+after ten minutes, and is lost when the extension restarts. Changes to the
+file, requested details, approval flags, target, tab, company, or checked
+receipt records require a fresh preview.
 
-If a receipt worker is still stopping or cannot be reaped, wait for cleanup.
-Further receipt workers are refused while cleanup is pending. If it persists,
-inspect the bridge and the OS permission state before restarting the bridge.
-Do not automatically retry the command or change folder permissions to release
-an uninspected stalled process.
+A same-date, same-amount match blocks creation. To proceed deliberately, obtain
+a new preview with `--allow-duplicate`, then authorize that preview. An
+incomplete duplicate search blocks creation and cannot be overridden. Another
+user can still create a matching receipt after the check.
 
-The preview parses the local PDF and reads the configured company and receipt
-inventory. It does not upload, navigate, edit a form, or save. Review the local
-PDF, file checksum/page count, company, purchase details including the VAT
-default, and duplicate matches. To authorize **both upload and save**, repeat
-the unchanged command with:
+### Input limits
 
-```sh
---yes --authorization TOKEN_FROM_PREVIEW
-```
+- Amounts must be positive and no greater than 999999.99, with at most two
+  decimal places using a point or comma.
+- Dates must be valid calendar dates from 48 months in the past through 12
+  months in the future. Calendar dates use Chrome's local timezone.
+- PDFs must have a `.pdf` extension, fit the approved size limit (maximum 25
+  MiB), contain 1 to 100 pages, and pass local parsing. Encrypted PDFs, forms
+  and some other interactive features, unsupported page structures, and
+  malformed content are refused before upload. Passing these checks does not
+  guarantee that Lemonaid can render every page.
 
-The token is single-use, expires after ten minutes and is lost when the extension
-restarts. Changed file bytes, fields, overrides, target, tab, company or relevant
-remote state require a fresh preview. Same-date/amount matches require separate
-explicit approval and a new preview with `--allow-duplicate`. An incomplete
-search cannot be overridden, including with `--yes`. Duplicate checking is not
-globally serializable: another client can create a matching receipt concurrently.
+PDF parsing has an 8-second CPU limit, a 12-second elapsed-time limit, and a
+512 MiB Rust-heap allocation limit. The allocation limit does not cap total
+process memory or provide a security sandbox.
+
+Local file preparation has a 45-second total limit, including folder checks,
+reading and parsing the PDF, transferring it to Chrome, and checking that the
+file has not been replaced. Slow Chrome transfers can exhaust this limit. An
+incomplete transfer does not start a server upload. See
+[Troubleshooting](#troubleshooting) for folder-access and cleanup failures.
 
 ### Attach to an existing purchase receipt
 
@@ -360,47 +358,45 @@ lemonaid receipts attach \
   --id RECORD_ID --file /absolute/path/to/attachment.pdf
 ```
 
-Review the exact target and existing originals. Existing originals require
-separate approval and a fresh preview with `--allow-existing-attachments`.
-Then repeat with `--yes --authorization TOKEN_FROM_PREVIEW`.
+Review the target and its existing files. If it already has attachments, obtain
+a new preview with `--allow-existing-attachments` before authorizing the
+addition. Add `--yes --authorization TOKEN_FROM_PREVIEW` to the unchanged
+command to save.
 
-Only unlocked, undeleted plain purchase receipts (`type=tosite`) are supported.
-Purchase invoices, payments, sales, bank statements, payroll, workflow-transition
-fields and unsupported record shapes are refused before upload. Attachments
-preserve notes, accounting fields, original IDs, existing page associations and
-deletion flags. There is no attachment note-editing option. Existing page order
-must permit adding pages without renumbering old pages.
+Only unlocked, undeleted purchase receipts (`type=tosite`) are supported.
+Purchase invoices, payments, sales, bank statements, and payroll records are
+unsupported. The bridge also refuses receipts with fields it cannot preserve or
+changes that would require another accounting action. Attachments preserve
+notes, accounting fields, existing files, page associations, and deletion
+flags. The addition must not require renumbering existing pages. Use Lemonaid
+directly when the bridge refuses an unsupported record.
 
 ### Results and interrupted operations
 
-`originalUploaded: true` means storage acknowledged the exact object, byte count
-and checksum. `receiptCommitted: true` means the atomic receipt/history/job
-commit was acknowledged. `saved: true` requires exact readback of the receipt
-and its new, operation-specific history document written in the same atomic
-batch. The new-folder mapping for creation shares that batch, so it is persisted
-with them even when the commit response was lost; portal rules deny reading the
-`kuitit-realtimedb` mapping, so no mapping request is made. No page images are
-uploaded; Lemonaid's processing job owns rendering. `processingVerified: false`
-and `processingStatus: "unknown"` explicitly mean backend processing is
-unverified. Direct REST save acceptance has offline coverage, not live
-implementation acceptance verification.
+| Result                                                     | Meaning                                                                                              |
+| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `originalUploaded: true`                                   | Storage confirmed the uploaded PDF's identity, size, and checksum.                                   |
+| `receiptCommitted: true`                                   | The save was acknowledged or confirmed by recovery checks.                                           |
+| `saved: true`                                              | The bridge read the receipt and this operation's history entry back from Lemonaid and verified them. |
+| `saved: false`                                             | No save was submitted, or Lemonaid definitively rejected it.                                         |
+| `saved: null`                                              | The bridge could not verify the outcome. Do not assume failure or success.                           |
+| `processingVerified: false`, `processingStatus: "unknown"` | The bridge has not verified completion of Lemonaid's PDF rendering and other processing.             |
 
-**Saving has server-side effects.** Authorization permits original storage,
-receipt/history writes, a folder mapping for creation, and a processing job.
-An uploaded PDF can remain when saving fails. The bridge never automatically
-retries uploads or writes and never rolls back by deleting anything.
+Saving uploads the PDF and writes the receipt, its history, and a processing
+request. An uploaded PDF can remain on the server even if saving fails. The
+bridge never automatically retries uploads or writes, and never deletes files
+or records to undo a failed operation.
 
-Failures distinguish `saved: false` (no receipt commit submitted or definitively
-rejected) from
-`saved: null` (unverified or ambiguous), with operation/receipt/original/history
-IDs. A commit whose exact receipt or operation-specific history readback fails
-remains unverified, not a successful save claim. A persistent operation journal
-blocks new uploads after an uncertain or partial operation, including after
-restart. A subsequent preview can reconcile a submitted commit by read-only
-checks and reports that the newly requested operation was not executed. If
-reconciliation cannot prove the save, the fence remains. Inspect the exact IDs
-and contact the bridge maintainer;
-do not clear the journal or repeat the write blindly.
+After a partial or uncertain operation, a persistent local journal blocks new
+uploads, including after a restart. Keep the returned operation, receipt,
+original, and history IDs. A later preview can check whether the earlier save
+succeeded without uploading or saving again. If it confirms that save, the
+result identifies the earlier operation and says the newly requested operation
+was not executed.
+
+If recovery cannot verify the save, new uploads remain blocked. Inspect the
+identified receipt in Lemonaid and contact the bridge maintainer. Do not clear
+the journal or repeat the write blindly.
 
 ## Prepare a bank statement
 
@@ -418,15 +414,29 @@ company, file, and month in Chrome before clicking Save.
 
 ## Troubleshooting
 
-| Problem                          | What to do                                                 |
-| -------------------------------- | ---------------------------------------------------------- |
-| Chrome connection is unavailable | Open and reload the signed-in Lemonaid tab                 |
-| The wrong company is active      | Switch to the configured company and run `lemonaid doctor` |
-| A capability is missing          | Run `lemonaid install` and enable it                       |
+| Problem                          | What to do                                                   |
+| -------------------------------- | ------------------------------------------------------------ |
+| Chrome connection is unavailable | Open and reload the signed-in Lemonaid tab                   |
+| The wrong company is active      | Switch to the configured company and run `lemonaid doctor`   |
+| A capability is missing          | Run `lemonaid install` and enable it                         |
 | An archive path is rejected      | Approve its parent with `lemonaid install --download-folder` |
-| A download is rejected           | Use a directory inside an approved download folder         |
-| A sync fails                     | Preserve and inspect `sync/failed/`, then rerun the command |
-| The extension does not connect   | Reload the unpacked extension and the Lemonaid tab         |
+| A download is rejected           | Use a directory inside an approved download folder           |
+| A sync fails                     | Preserve and inspect `sync/failed/`, then rerun the command  |
+| The extension does not connect   | Reload the unpacked extension and the Lemonaid tab           |
+
+### Receipt folder access and timeouts
+
+All configured upload folders must be readable, even when the selected PDF is
+in a different approved folder. On macOS, check Files and Folders permissions
+under System Settings → Privacy & Security if the helper cannot access a
+protected folder. Access from a terminal does not establish access for the
+Chrome-launched helper.
+
+If an error says a receipt worker is still stopping, wait for cleanup. New
+receipt operations are blocked until it exits. If cleanup does not finish,
+inspect the bridge and OS permission state before restarting the bridge. Do not
+automatically retry the command or grant permissions to release an uninspected
+stalled process. Preserve any unresolved operation journal.
 
 ## Security summary
 
@@ -435,6 +445,7 @@ company, file, and month in Chrome before clicking Save.
 - Capabilities limit which operations the bridge accepts.
 - Downloads and uploads stay within explicitly approved folders.
 - Downloads never replace existing files.
+- Receipt uploads and saves require a preview and explicit authorization.
 - Bank statement preparation requires explicit confirmation and leaves Save to
   you.
 
