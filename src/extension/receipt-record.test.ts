@@ -202,6 +202,51 @@ test("wire equality preserves int64 distinctions recursively in arrays and maps"
   expect(sameValue(wrap(a), wrap(a))).toBe(true);
 });
 
+// Firestore returns timestamps as normalized UTC RFC3339, trimming trailing
+// fractional zeros, so equal instants must compare equal without collapsing
+// submillisecond distinctions or accepting malformed text.
+test("wire equality compares Firestore timestamps by instant and rejects malformed values", async () => {
+  const { sameValue } = await import("./receipt-service.js");
+  const at = (value: unknown) => ({ timestampValue: value });
+  for (const [left, right] of [
+    ["2026-09-11T21:00:00.000Z", "2026-09-11T21:00:00Z"],
+    ["2026-09-11T21:00:00.100Z", "2026-09-11T21:00:00.1Z"],
+    ["2026-09-11T21:00:00.123400Z", "2026-09-11T21:00:00.1234Z"],
+    ["2026-09-11T23:00:00+02:00", "2026-09-11T21:00:00Z"],
+    ["2026-09-11T20:00:00-01:00", "2026-09-11T21:00:00Z"],
+  ])
+    expect(sameValue(at(left), at(right))).toBe(true);
+  for (const [left, right] of [
+    ["2026-09-11T21:00:00.123456789Z", "2026-09-11T21:00:00.123456788Z"],
+    ["2026-09-11T21:00:00.1Z", "2026-09-11T21:00:00.000000001Z"],
+    ["2026-09-11T21:00:00Z", "2026-09-11T21:00:01Z"],
+  ])
+    expect(sameValue(at(left), at(right))).toBe(false);
+  for (const malformed of [
+    "not-a-timestamp",
+    "2026-09-11T21:00:00",
+    "2026-09-11 21:00:00Z",
+    "2026-13-01T21:00:00Z",
+    "2026-02-30T21:00:00Z",
+    "2025-02-29T21:00:00Z",
+    "2026-09-11T24:00:00Z",
+    "2026-09-11T21:60:00Z",
+    "2026-09-11T21:00:60Z",
+    "2026-09-11T21:00:00.1234567890Z",
+    "2026-09-11T21:00:00.Z",
+    "2026-09-11T21:00:00+24:00",
+    "2026-09-11T21:00:00+02:60",
+  ])
+    expect(sameValue(at(malformed), at("2026-09-11T21:00:00Z"))).toBe(false);
+  expect(
+    sameValue(at("2026-09-11T21:00:00Z"), {
+      stringValue: "2026-09-11T21:00:00Z",
+    }),
+  ).toBe(false);
+  expect(sameValue(at("2026-09-11T21:00:00Z"), at(123))).toBe(false);
+  expect(sameValue(at("2026-09-11T21:00:00Z"), at(undefined))).toBe(false);
+});
+
 test.each(["l", "x", "b"])(
   "readback rejects unexpected workflow field %s",
   (key) => {

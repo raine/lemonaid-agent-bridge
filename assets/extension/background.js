@@ -1878,6 +1878,56 @@ Content-Type: application/pdf\r
     }
     return journal;
   }
+  function timestampNanos(value) {
+    if (typeof value.timestampValue !== "string")
+      return null;
+    const match = /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?([Zz]|[+-]\d{2}:\d{2})$/.exec(value.timestampValue);
+    if (!match)
+      return null;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = Number(match[6]);
+    const fraction = match[7] || "";
+    const zone = match[8];
+    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+    const monthDays = [
+      31,
+      leap ? 29 : 28,
+      31,
+      30,
+      31,
+      30,
+      31,
+      31,
+      30,
+      31,
+      30,
+      31
+    ];
+    if (year < 1 || month < 1 || month > 12 || day < 1 || day > monthDays[month - 1] || hour > 23 || minute > 59 || second > 59)
+      return null;
+    let offsetMinutes = 0;
+    if (zone !== "Z" && zone !== "z") {
+      const offsetHour = Number(zone.slice(1, 3));
+      const offsetMinute = Number(zone.slice(4, 6));
+      if (offsetHour > 23 || offsetMinute > 59)
+        return null;
+      offsetMinutes = offsetHour * 60 + offsetMinute;
+      if (zone[0] === "-")
+        offsetMinutes = -offsetMinutes;
+    }
+    const shifted = year - (month <= 2 ? 1 : 0);
+    const era = Math.floor(shifted / 400);
+    const yearOfEra = shifted - era * 400;
+    const dayOfYear = Math.floor((153 * (month + (month > 2 ? -3 : 9)) + 2) / 5) + day - 1;
+    const dayOfEra = yearOfEra * 365 + Math.floor(yearOfEra / 4) - Math.floor(yearOfEra / 100) + dayOfYear;
+    const days = era * 146097 + dayOfEra - 719468;
+    const seconds = BigInt(days) * 86400n + BigInt(hour * 3600 + minute * 60 + second - offsetMinutes * 60);
+    return seconds * 1000000000n + BigInt(fraction.padEnd(9, "0") || "0");
+  }
   function sameValue(left, right) {
     if (!left || !right || Object.keys(left).length !== 1 || Object.keys(right).length !== 1)
       return false;
@@ -1890,6 +1940,11 @@ Content-Type: application/pdf\r
     if ("integerValue" in left || "integerValue" in right) {
       const a = "integerValue" in left ? integer(left) : typeof left.doubleValue === "number" && Number.isInteger(left.doubleValue) ? BigInt(left.doubleValue) : null;
       const b = "integerValue" in right ? integer(right) : typeof right.doubleValue === "number" && Number.isInteger(right.doubleValue) ? BigInt(right.doubleValue) : null;
+      return a !== null && b !== null && a === b;
+    }
+    if ("timestampValue" in left || "timestampValue" in right) {
+      const a = timestampNanos(left);
+      const b = timestampNanos(right);
       return a !== null && b !== null && a === b;
     }
     if (left.mapValue && right.mapValue)

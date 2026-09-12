@@ -14,6 +14,35 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
   globalThis.chrome = originalChrome;
 });
+// Firestore readback returns normalized UTC timestamps with trailing fractional
+// zeros removed, unlike the `.000Z` text produced by Date#toISOString.
+function normalizeServerTimestamps(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(normalizeServerTimestamps);
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    if (
+      Object.keys(record).length === 1 &&
+      typeof record.timestampValue === "string"
+    ) {
+      const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?Z$/.exec(
+        record.timestampValue,
+      );
+      if (!match) return record;
+      const fraction = (match[2] || "").replace(/0+$/, "");
+      return {
+        ...record,
+        timestampValue: `${match[1]}${fraction ? `.${fraction}` : ""}Z`,
+      };
+    }
+    return Object.fromEntries(
+      Object.entries(record).map(([key, entry]) => [
+        key,
+        normalizeServerTimestamps(entry),
+      ]),
+    );
+  }
+  return value;
+}
 function harness(attachment = false) {
   const config = {
     nativeProtocolVersion: 2,
@@ -170,10 +199,13 @@ function harness(attachment = false) {
         writes: { update: WireDocument }[];
       };
       for (const write of writes)
-        documents.set(write.update.name, {
-          ...write.update,
-          updateTime: "2026-09-12T10:00:00Z",
-        });
+        documents.set(
+          write.update.name,
+          normalizeServerTimestamps({
+            ...write.update,
+            updateTime: "2026-09-12T10:00:00Z",
+          }) as WireDocument,
+        );
       if (controls.loseCommit) throw new Error("lost response");
       return Response.json({
         commitTime: "2026-09-12T10:00:00Z",
@@ -294,6 +326,43 @@ describe("request-based receipt saving without DOM", () => {
     h.restart();
     const reconciled = await h.run();
     expect(reconciled.saved).toBe(true);
+    expect(h.calls.filter((call) => call.url.endsWith(":commit"))).toHaveLength(
+      1,
+    );
+    expect(
+      h.calls.filter((call) => call.url.includes("firebasestorage")),
+    ).toHaveLength(1);
+  });
+  test("committed save accepts server-normalized timestamp readback", async () => {
+    const h = harness();
+    const confirmed = await h.confirm();
+    const result = await h.run(confirmed, h.bytes);
+    expect(result.saved).toBe(true);
+    expect(h.storage).toEqual({});
+    const timestamps = [...h.documents.values()]
+      .flatMap((document) => Object.values(document.fields))
+      .filter(
+        (value): value is { timestampValue: string } =>
+          !!value &&
+          typeof value === "object" &&
+          typeof value.timestampValue === "string",
+      );
+    expect(timestamps.length).toBeGreaterThan(0);
+    for (const value of timestamps)
+      expect(value.timestampValue).not.toMatch(/\.0+Z$/);
+  });
+  test("persisted-journal read-only reconciliation accepts server-normalized timestamps", async () => {
+    const h = harness();
+    const confirmed = await h.confirm();
+    h.controls.loseCommit = true;
+    const unknown = await h.run(confirmed, h.bytes);
+    expect(unknown.saved).toBeNull();
+    expect(h.storage.receiptSaveOperation).toBeDefined();
+    h.restart();
+    const reconciled = await h.run();
+    expect(reconciled.saved).toBe(true);
+    expect(reconciled.next).toContain("Reconciled a previous save by readback");
+    expect(h.storage).toEqual({});
     expect(h.calls.filter((call) => call.url.endsWith(":commit"))).toHaveLength(
       1,
     );
