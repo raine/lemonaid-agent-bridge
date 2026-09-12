@@ -837,6 +837,78 @@ export class LemonaidApi {
     };
   }
 
+  async receiptPreparationSnapshot(
+    auth: Auth,
+    params: { recordId: string | null; date: string | null },
+  ): Promise<Record<string, unknown>> {
+    const scope = await this.resolveScope(auth);
+    const company = {
+      businessId: this.session.config.businessId,
+      customerId: scope.customerId,
+      customerKey: scope.customerKey,
+      companyName: scope.customer.fields.nimi,
+    };
+    if (params.recordId) {
+      const id = validateRecordId(params.recordId);
+      const path = `kuitit/${scope.customerId}/kuitit/${id}`;
+      const document = await this.getDocument(auth, path);
+      if (
+        document.name !==
+        `projects/${this.staticConfig.firebaseProjectId}/databases/(default)/documents/${path}`
+      )
+        throw new Error(
+          "Receipt response does not identify the exact company and target.",
+        );
+      const record = decodeDocument(document);
+      return { company, record, category: categoryForReceipt(record.fields) };
+    }
+    const date = params.date || "";
+    const { documents, queriedMonths, queryWasFull } =
+      await this.runMonthlyIndexQueries(
+        auth,
+        `kuitit/${scope.customerId}`,
+        "kuitit",
+        date,
+        date,
+        this.staticConfig.maxResults,
+        (month) => `haku.ar1${month.suffix}`,
+      );
+    if (
+      queryWasFull ||
+      queriedMonths !== 1 ||
+      documents.length >= this.staticConfig.maxResults
+    )
+      throw new Error(
+        "Duplicate search is incomplete. No authorization or duplicate override can bypass this; inspect the month manually.",
+      );
+    const prefix = `projects/${this.staticConfig.firebaseProjectId}/databases/(default)/documents/kuitit/${scope.customerId}/kuitit/`;
+    if (
+      documents.some(
+        (document) =>
+          !document.name?.startsWith(prefix) ||
+          document.name.slice(prefix.length).includes("/"),
+      )
+    )
+      throw new Error(
+        "Duplicate search returned a record outside the configured company.",
+      );
+    const records = documents.map(decodeDocument);
+    if (records.some((record) => localDateNumber(record.fields) === null))
+      throw new Error(
+        "Duplicate search contains records without a usable date; refusing preparation.",
+      );
+    return {
+      company,
+      complete: true,
+      queriedMonths,
+      records: records.filter(
+        (record) =>
+          localDateNumber(record.fields) === fullDateNumber(date) &&
+          record.fields.poistettu !== true,
+      ),
+    };
+  }
+
   async assertStatementNotDuplicate(
     auth: Auth,
     statementMonth: string,

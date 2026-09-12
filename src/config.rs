@@ -17,10 +17,12 @@ pub const HOST_NAME: &str = "app.lemonaid_agent_bridge";
 pub const PORTAL_ORIGIN: &str = "https://lemonaid.lemontree.fi";
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 25 * 1024 * 1024;
 pub const DEFAULT_MAX_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
-pub const SUPPORTED_CAPABILITIES: [&str; 9] = [
+pub const SUPPORTED_CAPABILITIES: [&str; 11] = [
     "profile.read",
     "accounting.read",
     "receipts.read",
+    "receipts.write",
+    "receipts.attachments.write",
     "invoices.read",
     "reports.read",
     "documents.read",
@@ -75,13 +77,15 @@ impl BridgeConfig {
                     .all(|value| SUPPORTED_CAPABILITIES.contains(&value.as_str())),
             "Lemonaid Agent Bridge config has invalid capabilities."
         );
-        let statement_writes = self
-            .capabilities
-            .iter()
-            .any(|capability| capability == "bank-statements.write");
+        let pdf_writes = self.capabilities.iter().any(|capability| {
+            matches!(
+                capability.as_str(),
+                "bank-statements.write" | "receipts.write" | "receipts.attachments.write"
+            )
+        });
         ensure!(
-            statement_writes != self.upload_roots.is_empty(),
-            "Bank statement writes require approved statement folders, and those folders require bank-statements.write."
+            pdf_writes != self.upload_roots.is_empty(),
+            "PDF preparation requires approved upload folders, and those folders require a PDF preparation capability."
         );
         ensure!(
             self.upload_roots.iter().all(|root| root.is_absolute()),
@@ -222,6 +226,13 @@ mod tests {
         let mut invalid = config();
         invalid.business_id = "123".into();
         assert!(invalid.validate().is_err());
+        for capability in ["receipts.write", "receipts.attachments.write"] {
+            let mut receipt = config();
+            receipt.capabilities = vec!["receipts.read".into(), capability.into()];
+            assert!(receipt.clone().validate().is_err());
+            receipt.upload_roots = vec![PathBuf::from("/approved")];
+            assert!(receipt.validate().is_ok());
+        }
         let mut statement_write = config();
         statement_write.capabilities = vec!["bank-statements.write".into()];
         statement_write.upload_roots = vec![PathBuf::from("/approved")];

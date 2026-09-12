@@ -11,9 +11,9 @@ use crate::protocol::{
     Action, BankStatementPrepareParams, DocumentPdfParams, EmptyParams, HOST_BUILD_VERSION,
     InvoiceAttachmentDownloadParams, InvoiceInventoryParams, InvoiceListParams,
     InvoicePdfDownloadParams, NATIVE_PROTOCOL_VERSION, PayrollFileDownloadParams,
-    PayrollInventoryParams, PayrollRecordParams, ReceiptListParams, RecordDownloadParams,
-    RecordParams, ReportParams, ReportPdfParams, document_types, payroll_record_types,
-    report_pdf_types,
+    PayrollInventoryParams, PayrollRecordParams, ReceiptListParams, ReceiptPrepareParams,
+    RecordDownloadParams, RecordParams, ReportParams, ReportPdfParams, document_types,
+    payroll_record_types, report_pdf_types,
 };
 use crate::skill::{self, CodingAgentArg};
 use anyhow::{Context, Result, ensure};
@@ -26,7 +26,7 @@ use dialoguer::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-const HELP_AFTER: &str = "Commands that contact Lemonaid require their configured capability. Bank statement preparation is a dry run unless --yes is present. The configured signed-in Lemonaid tab must remain open in Chrome.";
+const HELP_AFTER: &str = "Commands that contact Lemonaid require their configured capability. PDF preparation is a dry run unless explicitly authorized. Receipts require --yes and a preview --authorization token. The configured signed-in Lemonaid tab must remain open in Chrome.";
 
 #[derive(Parser)]
 #[command(
@@ -61,7 +61,7 @@ enum Command {
         #[command(subcommand)]
         command: AccountingCommand,
     },
-    /// Read purchase, sales, bank, and payroll records
+    /// Read records and prepare unsaved purchase receipts or PDF attachments
     Receipts {
         #[command(subcommand)]
         command: ReceiptsCommand,
@@ -108,7 +108,7 @@ struct InstallArgs {
     /// Enable a capability (repeatable)
     #[arg(long = "capability")]
     capabilities: Vec<String>,
-    /// Approve a folder containing bank statements (repeatable)
+    /// Approve a folder containing upload PDFs (repeatable)
     #[arg(
         long = "statement-folder",
         visible_alias = "upload-root",
@@ -291,11 +291,14 @@ fn interactive_install_options<P: InstallPrompts>(
     };
     let upload_roots = if args.upload_roots.is_empty() {
         prompts.paths(
-            "Approved bank-statement folders, separated by semicolons (- clears)",
+            "Approved PDF upload folders, separated by semicolons (- clears)",
             previous.map_or(&[], |config| config.upload_roots.as_slice()),
-            capabilities
-                .iter()
-                .any(|value| value == "bank-statements.write"),
+            capabilities.iter().any(|value| {
+                matches!(
+                    value.as_str(),
+                    "bank-statements.write" | "receipts.write" | "receipts.attachments.write"
+                )
+            }),
         )?
     } else {
         args.upload_roots
@@ -381,8 +384,58 @@ enum ReceiptsCommand {
     List(ReceiptListArgs),
     /// Read one record by its Lemonaid ID
     Get(RecordArgs),
+    /// Preview or prepare an unsaved purchase PDF receipt
+    Prepare(ReceiptPrepareArgs),
+    /// Preview or add a PDF to an existing receipt without saving
+    Attach(ReceiptAttachArgs),
     /// Download one receipt and its pages as a checksum-verified PDF
     Download(RecordDownloadArgs),
+}
+
+#[derive(Args)]
+struct ReceiptAuthorizationArgs {
+    #[arg(long)]
+    file: PathBuf,
+    /// Authorize upload and unsaved form changes after reviewing a preview
+    #[arg(long, requires = "authorization")]
+    yes: bool,
+    /// One-use token from the preview, valid for ten minutes
+    #[arg(long, requires = "yes")]
+    authorization: Option<String>,
+}
+
+#[derive(Args)]
+struct ReceiptPrepareArgs {
+    #[command(flatten)]
+    authorization: ReceiptAuthorizationArgs,
+    #[arg(long, value_parser = parse_date)]
+    date: String,
+    #[arg(long, value_parser = parse_receipt_amount)]
+    amount: String,
+    #[arg(long, value_parser = ["personal", "company"])]
+    payment_source: String,
+    #[arg(long)]
+    note: Option<String>,
+    /// Separately authorize a same-date, same-amount duplicate
+    #[arg(long)]
+    allow_duplicate: bool,
+}
+
+#[derive(Args)]
+struct ReceiptAttachArgs {
+    #[command(flatten)]
+    authorization: ReceiptAuthorizationArgs,
+    #[arg(long)]
+    id: String,
+    /// Separately authorize adding to a record which already has originals
+    #[arg(long)]
+    allow_existing_attachments: bool,
+}
+
+fn parse_receipt_amount(value: &str) -> std::result::Result<String, String> {
+    crate::protocol::receipt_minor_units(value)
+        .map(|_| value.to_owned())
+        .map_err(|e| e.to_string())
 }
 
 #[derive(Args)]
@@ -673,6 +726,32 @@ pub async fn run() -> Result<()> {
             AccountingCommand::Status => Action::AccountingStatus(EmptyParams {}),
         },
         Command::Receipts { command } => match command {
+            ReceiptsCommand::Prepare(args) => Action::ReceiptPrepare(ReceiptPrepareParams {
+                file_path: args.authorization.file,
+                date: Some(args.date),
+                amount: Some(args.amount),
+                payment_source: Some(args.payment_source),
+                note: args.note,
+                record_id: None,
+                confirmed: args.authorization.yes,
+                authorization: args.authorization.authorization,
+                allow_duplicate: args.allow_duplicate,
+                allow_existing_attachments: false,
+            }),
+            ReceiptsCommand::Attach(args) => {
+                Action::ReceiptAttachmentPrepare(ReceiptPrepareParams {
+                    file_path: args.authorization.file,
+                    date: None,
+                    amount: None,
+                    payment_source: None,
+                    note: None,
+                    record_id: Some(args.id),
+                    confirmed: args.authorization.yes,
+                    authorization: args.authorization.authorization,
+                    allow_duplicate: false,
+                    allow_existing_attachments: args.allow_existing_attachments,
+                })
+            }
             ReceiptsCommand::List(args) => {
                 ensure!(args.from <= args.to, "--from must be on or before --to.");
                 Action::ReceiptsList(ReceiptListParams {
@@ -793,11 +872,19 @@ pub async fn run() -> Result<()> {
             }
         },
     };
-    print_json(
-        &BridgeClient::new(&config.hmac_secret)
-            .request(action)
-            .await?,
-    )
+    let receipt_path = match &action {
+        Action::ReceiptPrepare(params) | Action::ReceiptAttachmentPrepare(params) => {
+            Some(params.file_path.clone())
+        }
+        _ => None,
+    };
+    let mut result = BridgeClient::new(&config.hmac_secret)
+        .request(action)
+        .await?;
+    if let Some(path) = receipt_path {
+        result["file"]["filePath"] = json!(path);
+    }
+    print_json(&result)
 }
 
 fn parse_date(value: &str) -> std::result::Result<String, String> {
@@ -1251,6 +1338,55 @@ fn print_json(value: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receipt_cli_requires_strict_amounts_and_explicit_preview_authorization() {
+        let base = [
+            "lemonaid",
+            "receipts",
+            "prepare",
+            "--file",
+            "/approved/receipt.pdf",
+            "--date",
+            "2026-09-12",
+            "--amount",
+            "1,23",
+            "--payment-source",
+            "personal",
+        ];
+        assert!(Cli::try_parse_from(base).is_ok());
+        assert!(Cli::try_parse_from(base.into_iter().chain(["--yes"])).is_err());
+        assert!(Cli::try_parse_from(base.into_iter().chain(["--authorization", "token"])).is_err());
+        assert!(
+            Cli::try_parse_from(base.into_iter().chain([
+                "--yes",
+                "--authorization",
+                "token",
+                "--allow-duplicate"
+            ]))
+            .is_ok()
+        );
+        let mut invalid = base;
+        invalid[8] = "1.234";
+        assert!(Cli::try_parse_from(invalid).is_err());
+        let attach = [
+            "lemonaid",
+            "receipts",
+            "attach",
+            "--file",
+            "/approved/receipt.pdf",
+            "--id",
+            "receipt-1",
+        ];
+        assert!(Cli::try_parse_from(attach).is_ok());
+        assert!(
+            Cli::try_parse_from(attach.into_iter().chain(["--note", "must preserve"])).is_err()
+        );
+        assert!(Cli::try_parse_from(attach.into_iter().chain(["--allow-duplicate"])).is_err());
+        assert!(
+            Cli::try_parse_from(attach.into_iter().chain(["--allow-existing-attachments"])).is_ok()
+        );
+    }
 
     #[test]
     fn parses_bounded_read_and_confirmed_write_commands() {

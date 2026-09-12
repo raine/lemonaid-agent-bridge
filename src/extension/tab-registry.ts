@@ -267,14 +267,27 @@ export class TabRegistry {
     return null;
   }
 
-  async requestAuth(): Promise<Auth> {
-    const tab = this.configuredTab();
+  receiptTab(): number {
+    if (this.connections.size !== 1 || !this.session.optionalConfig)
+      throw new Error(
+        "Receipt preparation requires exactly one connected Lemonaid tab.",
+      );
+    return this.connections.keys().next().value!;
+  }
+
+  async requestAuth(pinnedTabId?: number, documentId?: string): Promise<Auth> {
+    const tab =
+      pinnedTabId === undefined
+        ? this.configuredTab()
+        : this.connections.has(pinnedTabId)
+          ? ([pinnedTabId, this.connections.get(pinnedTabId)!] as const)
+          : null;
     if (!tab) {
       throw new Error("Open the configured signed-in Lemonaid tab in Chrome.");
     }
     const [tabId, connection] = tab;
     const results = await chrome.scripting.executeScript({
-      target: { tabId },
+      target: documentId ? { tabId, documentIds: [documentId] } : { tabId },
       world: "MAIN",
       func: readFirebaseAuthInMainWorld,
     });
@@ -312,6 +325,22 @@ export class TabRegistry {
     const tab = this.configuredTab();
     if (!tab) throw new Error("Open the configured Lemonaid tab in Chrome.");
     const [tabId] = tab;
+    const priorReceipt = await chrome.scripting.executeScript({
+      target: { tabId },
+      world: "MAIN",
+      func: () =>
+        Boolean(
+          (
+            globalThis as typeof globalThis & {
+              __lemonaidReceiptWatch?: unknown;
+            }
+          ).__lemonaidReceiptWatch,
+        ),
+    });
+    if (priorReceipt[0]?.result !== false)
+      throw new Error(
+        "A receipt preparation is unresolved. Inspect and reload the tab manually before preparing a bank statement.",
+      );
     await chrome.tabs.update(tabId, {
       url: `${this.staticConfig.portalOrigin}/tositteet/tiliote`,
       active: true,

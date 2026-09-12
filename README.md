@@ -4,8 +4,9 @@
 one Lemonaid company through your signed-in Chrome session. Credentials stay in
 Chrome, and the bridge only permits the capabilities and folders you approve.
 
-It can also prepare a bank statement in Lemonaid's upload form. It never clicks
-Save.
+It can also prepare purchase receipts, add PDFs to existing receipts, and
+prepare bank statements in Lemonaid's own forms. It never clicks Save.
+Selecting a PDF uploads it to server storage even when the form is left unsaved.
 
 ## Requirements
 
@@ -42,9 +43,10 @@ lemonaid install
 
 Choose the company, capabilities, and approved folders. An approved download
 folder is a directory where the bridge may create archives and downloaded
-files, including any subdirectories. An approved bank-statement folder limits
-which local PDFs may be prepared for upload. A later install uses the saved
-configuration as its defaults.
+files, including any subdirectories. An approved upload folder limits
+which local PDFs may be prepared for upload. `--statement-folder` and its
+`--upload-root` alias configure the same approved folders for all PDF uploads.
+A later install uses the saved configuration as its defaults.
 
 New installations place the unpacked extension in a visible, user-owned
 folder:
@@ -108,6 +110,8 @@ Each operation requires its capability to be enabled during setup.
 | `profile.read`          | Read the active user and company profile                         |
 | `accounting.read`       | Read monthly accounting status                                   |
 | `receipts.read`         | List and inspect receipts and related records                    |
+| `receipts.write`        | Prepare an unsaved purchase receipt, with `receipts.read`         |
+| `receipts.attachments.write` | Add an unsaved PDF attachment, with `receipts.read`          |
 | `invoices.read`         | List and inspect outgoing invoices                               |
 | `reports.read`          | Read bookkeeping reports and account details                     |
 | `documents.read`        | List company documents by fiscal year                            |
@@ -116,7 +120,8 @@ Each operation requires its capability to be enabled during setup.
 | `bank-statements.write` | Prepare a bank statement form without saving it                  |
 
 `files.download` requires an approved download folder.
-`bank-statements.write` requires an approved bank-statement folder.
+Each PDF preparation capability requires an approved upload folder. Enabling
+`bank-statements.write` does not enable purchase receipt or attachment preparation.
 
 Inspect the active configuration with:
 
@@ -289,6 +294,75 @@ lemonaid receipts download \
 Invoice, report, company document, and payroll downloads use the same approved
 folder rules. The bridge verifies each file and refuses to replace an existing
 file.
+
+## Prepare a purchase receipt or attachment
+
+Enable `receipts.read` and either `receipts.write` for purchases or
+`receipts.attachments.write` for attachments. Approve the PDF's folder with
+`lemonaid install --statement-folder /absolute/path/to/receipts` (or
+`--upload-root`). Keep exactly one connected Lemonaid tab open, with the company
+name visible in its menu. Purchase field entry requires the Finnish UI.
+
+Start with a preview:
+
+```sh
+lemonaid receipts prepare \
+  --file /absolute/path/to/receipt.pdf \
+  --date 2026-09-12 --amount 12,34 --payment-source personal \
+  --note "Office supplies"
+```
+
+Use `--payment-source company` for company funds. Amounts must be positive,
+at most 999999.99, and use a decimal point or comma with no more than two decimal
+places. Dates must be valid calendar dates within the portal's rolling window:
+48 months into the past through 12 months into the future. PDFs must have a PDF
+header, a `.pdf` extension, and fit the configured size limit (at most 25 MiB).
+
+The preview reads company and receipt data, but does not navigate, change a form,
+or upload. Review the local PDF and the returned file checksum, company,
+requested details, and duplicate matches. Then explicitly authorize the exact
+preview by repeating the command with both:
+
+```sh
+--yes --authorization TOKEN_FROM_PREVIEW
+```
+
+The token is single-use, expires after ten minutes, and is lost if the extension
+restarts. Changing the file, details, override flags, target, tab, company, or
+relevant remote data requires a new preview. Same-date, same-amount receipts block
+preparation unless a new preview includes `--allow-duplicate`. An incomplete
+duplicate search cannot be overridden, including with `--yes`.
+
+To add a PDF to an existing transaction, use an exact ID from `receipts list`:
+
+```sh
+lemonaid receipts attach \
+  --id RECORD_ID --file /absolute/path/to/attachment.pdf
+```
+
+Review the exact target and existing originals. If it already has originals,
+obtain a fresh preview with `--allow-existing-attachments` after deciding that
+another attachment is intended. This is separate from duplicate authorization.
+Then repeat with `--yes --authorization TOKEN_FROM_PREVIEW`.
+
+Attachments are additive: notes, dates, amounts, payment source, category, VAT,
+and existing previews must be preserved. There is no attachment note-editing
+option. Only unlocked purchase and purchase-invoice receipts are supported.
+Deleted, locked, sales, bank, payroll, payment, redirected, and unsupported forms
+are refused. If opening an editor changes a default field, preparation stops
+rather than silently changing the transaction.
+
+Success returns `prepared: true, saved: false` only after a matching completed
+storage upload, a new loaded original preview without form/parsing errors, and
+company, target, and field readback. Inspect everything in Chrome before saving
+manually. File selection and progress alone are not completion evidence.
+
+**Uploads have server-side effects before Save.** Stored PDFs and server-side
+PDF processing can remain after discarding an unsaved form. On failure or timeout,
+inspect Chrome rather than retrying. The bridge never retries uploads, saves,
+sends, or deletes; Lemonaid's own upload SDK may retry network requests. A retry
+observed during preparation causes refusal rather than a success claim. Inspect
+and reload an unresolved form manually before starting another preparation.
 
 ## Prepare a bank statement
 

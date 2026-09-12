@@ -39,7 +39,9 @@
     "payroll.inventory": ["payroll.read"],
     "payroll.record.get": ["payroll.read"],
     "payroll.file.download": ["payroll.read", "files.download"],
-    "bank-statements.prepare": ["bank-statements.write"]
+    "bank-statements.prepare": ["bank-statements.write"],
+    "receipts.prepare": ["receipts.read", "receipts.write"],
+    "receipts.attachment.prepare": ["receipts.read", "receipts.attachments.write"]
   },
   "readOnly": false,
   "limits": {
@@ -57,7 +59,10 @@
       "command",
       "statement_start",
       "statement_chunk",
-      "statement_end"
+      "statement_end",
+      "receipt_start",
+      "receipt_chunk",
+      "receipt_end"
     ],
     "extensionToHost": [
       "tab_ready",

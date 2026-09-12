@@ -18,7 +18,8 @@ export interface StatementTransfer {
 
 export interface StatementStart {
   id: string;
-  statementMonth: unknown;
+  statementMonth?: unknown;
+  receipt?: boolean;
   fileName: unknown;
   mimeType: unknown;
   size: unknown;
@@ -88,8 +89,9 @@ export class StatementTransferLifecycle {
         message.id,
       );
     if (
-      typeof message.statementMonth !== "string" ||
-      !/^\d{4}-(0[1-9]|1[0-2])$/.test(message.statementMonth)
+      !message.receipt &&
+      (typeof message.statementMonth !== "string" ||
+        !/^\d{4}-(0[1-9]|1[0-2])$/.test(message.statementMonth))
     )
       throw new StatementTransferError(
         "Statement month is invalid.",
@@ -132,7 +134,10 @@ export class StatementTransferLifecycle {
     this.active = {
       transfer: {
         id: message.id,
-        statementMonth: message.statementMonth,
+        statementMonth:
+          typeof message.statementMonth === "string"
+            ? message.statementMonth
+            : "",
         fileName: message.fileName,
         mimeType: message.mimeType,
         size: message.size as number,

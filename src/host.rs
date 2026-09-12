@@ -1,6 +1,7 @@
 mod dispatch;
 mod download;
 mod native_messaging;
+mod receipt;
 mod runtime;
 mod socket;
 mod statement;

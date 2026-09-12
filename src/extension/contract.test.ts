@@ -56,7 +56,7 @@ describe("capability-scoped bridge contract", () => {
         {
           businessId: "1234567-8",
           extensionBuildId: "a".repeat(64),
-          capabilities: ["receipts.write"],
+          capabilities: ["invoices.write"],
           maxFileBytes: 25 * 1024 * 1024,
           maxDownloadBytes: 1024 * 1024 * 1024,
         },

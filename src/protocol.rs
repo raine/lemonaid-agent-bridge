@@ -192,6 +192,91 @@ pub struct BankStatementPrepareParams {
     pub confirmed: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReceiptPrepareParams {
+    pub file_path: PathBuf,
+    pub date: Option<String>,
+    pub amount: Option<String>,
+    pub payment_source: Option<String>,
+    pub note: Option<String>,
+    pub record_id: Option<String>,
+    pub confirmed: bool,
+    pub authorization: Option<String>,
+    pub allow_duplicate: bool,
+    pub allow_existing_attachments: bool,
+}
+
+pub fn receipt_minor_units(value: &str) -> Result<u32> {
+    let parts: Vec<_> = value.split(['.', ',']).collect();
+    ensure!(
+        parts.len() <= 2
+            && !parts[0].is_empty()
+            && parts[0].len() <= 6
+            && parts[0].bytes().all(|b| b.is_ascii_digit())
+            && (parts.len() == 1
+                || (!parts[1].is_empty()
+                    && parts[1].len() <= 2
+                    && parts[1].bytes().all(|b| b.is_ascii_digit()))),
+        "Amount must be positive, at most 999999.99, with at most two decimal places (point or comma)."
+    );
+    let whole: u32 = parts[0].parse()?;
+    let fraction = if parts.len() == 1 {
+        0
+    } else {
+        parts[1].parse::<u32>()? * if parts[1].len() == 1 { 10 } else { 1 }
+    };
+    let minor = whole * 100 + fraction;
+    ensure!(
+        (1..=99_999_999).contains(&minor),
+        "Amount must be between 0.01 and 999999.99."
+    );
+    Ok(minor)
+}
+
+impl ReceiptPrepareParams {
+    pub fn validate(&self, attachment: bool) -> Result<()> {
+        ensure!(self.file_path.is_absolute(), "PDF path must be absolute.");
+        ensure!(
+            self.confirmed == self.authorization.is_some(),
+            "Preparation requires both --yes and the preview --authorization token."
+        );
+        if let Some(token) = &self.authorization {
+            ensure!(
+                uuid::Uuid::parse_str(token).is_ok(),
+                "Invalid preview authorization token."
+            );
+        }
+        if attachment {
+            validate_record_id(self.record_id.as_deref().unwrap_or_default())?;
+            ensure!(
+                self.date.is_none()
+                    && self.amount.is_none()
+                    && self.payment_source.is_none()
+                    && self.note.is_none()
+                    && !self.allow_duplicate,
+                "Attachment preparation only adds a PDF; note and accounting field editing is unsupported."
+            );
+        } else {
+            ensure!(
+                self.record_id.is_none() && !self.allow_existing_attachments,
+                "Unexpected attachment options."
+            );
+            validate_date(self.date.as_deref().unwrap_or_default())?;
+            receipt_minor_units(self.amount.as_deref().unwrap_or_default())?;
+            ensure!(
+                matches!(self.payment_source.as_deref(), Some("personal" | "company")),
+                "Payment source must be personal or company."
+            );
+            ensure!(
+                self.note.as_ref().is_none_or(|note| note.len() <= 4000),
+                "Note exceeds 4000 bytes."
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     HostRestart(EmptyParams),
@@ -214,6 +299,8 @@ pub enum Action {
     PayrollRecordGet(PayrollRecordParams),
     PayrollFileDownload(PayrollFileDownloadParams),
     BankStatementPrepare(BankStatementPrepareParams),
+    ReceiptPrepare(ReceiptPrepareParams),
+    ReceiptAttachmentPrepare(ReceiptPrepareParams),
 }
 
 impl Action {
@@ -239,6 +326,8 @@ impl Action {
             Self::PayrollRecordGet(_) => "payroll.record.get",
             Self::PayrollFileDownload(_) => "payroll.file.download",
             Self::BankStatementPrepare(_) => "bank-statements.prepare",
+            Self::ReceiptPrepare(_) => "receipts.prepare",
+            Self::ReceiptAttachmentPrepare(_) => "receipts.attachment.prepare",
         }
     }
 
@@ -263,6 +352,9 @@ impl Action {
             Self::PayrollRecordGet(params) => serde_json::to_value(params),
             Self::PayrollFileDownload(params) => serde_json::to_value(params),
             Self::BankStatementPrepare(params) => serde_json::to_value(params),
+            Self::ReceiptPrepare(params) | Self::ReceiptAttachmentPrepare(params) => {
+                serde_json::to_value(params)
+            }
         }
         .expect("action parameters serialize")
     }
@@ -439,6 +531,16 @@ impl Action {
                 validate_record_id(&params.file_id)?;
                 validate_output(&params.output)?;
                 Ok(Self::PayrollFileDownload(params))
+            }
+            "receipts.prepare" | "receipts.attachment.prepare" => {
+                let params: ReceiptPrepareParams = decode(params)?;
+                let attachment = name == "receipts.attachment.prepare";
+                params.validate(attachment)?;
+                Ok(if attachment {
+                    Self::ReceiptAttachmentPrepare(params)
+                } else {
+                    Self::ReceiptPrepare(params)
+                })
             }
             "bank-statements.prepare" => {
                 let params: BankStatementPrepareParams = decode(params)?;
@@ -683,6 +785,81 @@ mod tests {
     use super::*;
 
     const SECRET: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn purchase_params() -> ReceiptPrepareParams {
+        ReceiptPrepareParams {
+            file_path: PathBuf::from("/approved/receipt.pdf"),
+            date: Some("2026-09-12".into()),
+            amount: Some("12,34".into()),
+            payment_source: Some("personal".into()),
+            note: None,
+            record_id: None,
+            confirmed: false,
+            authorization: None,
+            allow_duplicate: false,
+            allow_existing_attachments: false,
+        }
+    }
+
+    #[test]
+    fn receipt_amounts_use_strict_minor_units() {
+        for (value, expected) in [
+            ("0.01", 1),
+            ("0,01", 1),
+            ("1", 100),
+            ("12.3", 1230),
+            ("999999,99", 99_999_999),
+        ] {
+            assert_eq!(receipt_minor_units(value).unwrap(), expected);
+        }
+        for value in [
+            "0",
+            "-1",
+            "+1",
+            "1.001",
+            "1,001",
+            "1,2.3",
+            "1.2,3",
+            "1,",
+            ".01",
+            " 1",
+            "1e2",
+            "1000000",
+            "999999.999",
+            "NaN",
+        ] {
+            assert!(receipt_minor_units(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn receipt_preparation_requires_preview_token_and_separate_typed_controls() {
+        let mut params = purchase_params();
+        assert!(params.validate(false).is_ok());
+        params.confirmed = true;
+        assert!(params.validate(false).is_err());
+        params.authorization = Some(uuid::Uuid::new_v4().to_string());
+        assert!(params.validate(false).is_ok());
+        params.date = Some("2026-02-29".into());
+        assert!(params.validate(false).is_err());
+        params.date = Some("2024-02-29".into());
+        assert!(params.validate(false).is_ok());
+        params.record_id = Some("receipt-1".into());
+        assert!(params.validate(false).is_err());
+        assert!(params.validate(true).is_err());
+        params.date = None;
+        params.amount = None;
+        params.payment_source = None;
+        assert!(params.validate(true).is_ok());
+        params.note = Some("must not edit notes".into());
+        assert!(params.validate(true).is_err());
+        params.note = None;
+        params.allow_duplicate = true;
+        assert!(params.validate(true).is_err());
+        params.allow_duplicate = false;
+        params.allow_existing_attachments = true;
+        assert!(params.validate(true).is_ok());
+    }
 
     #[test]
     fn authenticates_typed_read_request_once() {

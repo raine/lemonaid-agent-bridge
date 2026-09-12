@@ -1,3 +1,4 @@
+import { ReceiptService } from "./receipt-service.js";
 import type { NativeMessage, StaticBridgeConfig } from "./background-types.js";
 import { CommandService } from "./commands.js";
 import { LemonaidApi } from "./lemonaid-api.js";
@@ -35,6 +36,15 @@ export class NativeBridge {
   private reconnectTimer: number | null = null;
   private statementExpiryTimer: number | null = null;
   private readonly statementTransfers = new StatementTransferLifecycle();
+  private readonly receiptTransfers = new StatementTransferLifecycle();
+  private receiptTransfer: {
+    id: string;
+    deadline: number;
+    action: string;
+    params: Record<string, unknown>;
+  } | null = null;
+  private receiptExpiry: ReturnType<typeof setTimeout> | null = null;
+  private readonly receipts: ReceiptService;
 
   constructor(
     private readonly staticConfig: StaticBridgeConfig,
@@ -42,7 +52,9 @@ export class NativeBridge {
     private readonly tabs: TabRegistry,
     private readonly commands: CommandService,
     private readonly api: LemonaidApi,
-  ) {}
+  ) {
+    this.receipts = new ReceiptService(session, tabs, api);
+  }
 
   connect(): void {
     if (this.nativePort || this.tabs.size === 0) return;
@@ -66,6 +78,10 @@ export class NativeBridge {
     this.nativePort = null;
     this.session.clear();
     this.statementTransfers.cancel();
+    this.receiptTransfers.cancel();
+    this.receiptTransfer = null;
+    this.receipts.clear();
+    if (this.receiptExpiry) clearTimeout(this.receiptExpiry);
     this.clearStatementExpiry();
     if (this.tabs.size > 0 && this.reconnectTimer === null) {
       this.reconnectTimer = self.setTimeout(() => {
@@ -236,7 +252,131 @@ export class NativeBridge {
 
     if (!requestIdPattern.test(message.id || "")) return;
     const id = message.id as string;
+    if (message.type === "receipt_start") {
+      try {
+        if (
+          this.receipts.busy ||
+          this.statementTransfers.hasActiveTransfer() ||
+          this.receiptTransfers.hasActiveTransfer()
+        )
+          throw new Error("Another PDF preparation is unresolved.");
+        if (
+          !["receipts.prepare", "receipts.attachment.prepare"].includes(
+            message.action || "",
+          )
+        )
+          throw new Error("Unsupported receipt transfer action.");
+        this.session.requireCapabilities(
+          ...requiredCapabilities(message.action!)!,
+        );
+        this.receiptTransfers.start(
+          {
+            id,
+            receipt: true,
+            fileName: message.fileName,
+            mimeType: message.mimeType,
+            size: message.size,
+            sha256: message.sha256,
+            chunkCount: message.chunkCount,
+          },
+          this.session.config.maxFileBytes,
+          Date.now(),
+        );
+        this.receiptTransfer = {
+          id,
+          deadline: Date.now() + 90_000,
+          action: message.action!,
+          params: message.params || {},
+        };
+        this.receiptExpiry = setTimeout(() => {
+          const expired = this.receiptTransfers.expire(Date.now());
+          if (expired) {
+            this.receiptTransfer = null;
+            this.postResult(
+              expired,
+              false,
+              "Receipt transfer expired; no upload attempted.",
+            );
+          }
+        }, statementTransferExpiryMs);
+      } catch (error) {
+        this.postResult(id, false, error);
+      }
+      return;
+    }
+    if (message.type === "receipt_chunk") {
+      try {
+        this.receiptTransfers.append(
+          id,
+          message.index,
+          message.data,
+          Date.now(),
+        );
+      } catch (error) {
+        this.postResult(id, false, error);
+      }
+      return;
+    }
+    if (message.type === "receipt_end") {
+      const receipt = this.receiptTransfer;
+      try {
+        if (!receipt || receipt.id !== id)
+          throw new Error("Receipt transfer identity mismatch.");
+        const file = this.receiptTransfers.complete(id, Date.now());
+        if (this.receiptExpiry) clearTimeout(this.receiptExpiry);
+        const metadata = receipt.params.file as
+          | { fileName?: unknown; size?: unknown; sha256?: unknown }
+          | undefined;
+        if (
+          metadata?.sha256 !== file.sha256 ||
+          metadata.size !== file.size ||
+          metadata.fileName !== file.fileName
+        )
+          throw new Error("Receipt transfer differs from authorized metadata.");
+        const port = this.nativePort;
+        verifyStatementTransfer(file)
+          .then((bytes) => {
+            if (this.nativePort !== port || this.receiptTransfer !== receipt)
+              throw new Error(
+                "Receipt transfer was cancelled by a native connection change.",
+              );
+            return this.receipts.run(
+              receipt.action,
+              receipt.params,
+              bytes,
+              receipt.deadline,
+            );
+          })
+          .then((data) => this.postResult(id, true, data))
+          .catch((error) => this.postResult(id, false, error))
+          .finally(() => {
+            this.receiptTransfers.finish(id);
+            this.receiptTransfer = null;
+          });
+      } catch (error) {
+        this.receiptTransfers.finish(id);
+        this.postResult(id, false, error);
+      }
+      return;
+    }
     if (message.type === messageType.command) {
+      if (
+        message.action === "receipts.prepare" ||
+        message.action === "receipts.attachment.prepare"
+      ) {
+        if (
+          this.statementTransfers.hasActiveTransfer() ||
+          this.receiptTransfers.hasActiveTransfer()
+        ) {
+          this.postResult(id, false, "Another PDF preparation is unresolved.");
+          return;
+        }
+        this.receipts
+          .run(message.action, message.params || {})
+          .then((data) => this.postResult(id, true, data))
+          .catch((error) => this.postResult(id, false, error));
+        return;
+      }
       if (
         message.action === "receipts.pdf.download" ||
         message.action === "invoices.pdf.download" ||
@@ -258,6 +398,8 @@ export class NativeBridge {
     }
     if (message.type === messageType.statementStart) {
       try {
+        if (this.receipts.busy || this.receiptTransfers.hasActiveTransfer())
+          throw new Error("Another PDF preparation is unresolved.");
         this.statementTransfers.start(
           {
             id,

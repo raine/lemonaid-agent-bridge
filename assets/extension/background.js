@@ -4,6 +4,11 @@
   // src/extension/policy.ts
   var actionCapabilities = {
     doctor: [],
+    "receipts.prepare": ["receipts.read", "receipts.write"],
+    "receipts.attachment.prepare": [
+      "receipts.read",
+      "receipts.attachments.write"
+    ],
     "profile.get": ["profile.read"],
     "accounting.status": ["accounting.read"],
     "receipts.list": ["receipts.read"],
@@ -60,7 +65,7 @@
       const action = message.action || "";
       if (!isBridgeAction(action))
         throw new Error("The local helper requested an unsupported action.");
-      if (action === "bank-statements.prepare" || action === "receipts.pdf.download" || action === "invoices.pdf.download" || action === "invoices.attachment.download" || action === "reports.pdf.download" || action === "documents.pdf.download" || action === "payroll.file.download")
+      if (action === "receipts.prepare" || action === "receipts.attachment.prepare" || action === "bank-statements.prepare" || action === "receipts.pdf.download" || action === "invoices.pdf.download" || action === "invoices.attachment.download" || action === "reports.pdf.download" || action === "documents.pdf.download" || action === "payroll.file.download")
         throw new Error("This action requires a native file transfer.");
       const requirements = requiredCapabilities(action);
       if (!requirements)
@@ -608,6 +613,40 @@
         }
       };
     }
+    async receiptPreparationSnapshot(auth, params) {
+      const scope = await this.resolveScope(auth);
+      const company = {
+        businessId: this.session.config.businessId,
+        customerId: scope.customerId,
+        customerKey: scope.customerKey,
+        companyName: scope.customer.fields.nimi
+      };
+      if (params.recordId) {
+        const id = validateRecordId(params.recordId);
+        const path = `kuitit/${scope.customerId}/kuitit/${id}`;
+        const document2 = await this.getDocument(auth, path);
+        if (document2.name !== `projects/${this.staticConfig.firebaseProjectId}/databases/(default)/documents/${path}`)
+          throw new Error("Receipt response does not identify the exact company and target.");
+        const record = decodeDocument(document2);
+        return { company, record, category: categoryForReceipt(record.fields) };
+      }
+      const date = params.date || "";
+      const { documents, queriedMonths, queryWasFull } = await this.runMonthlyIndexQueries(auth, `kuitit/${scope.customerId}`, "kuitit", date, date, this.staticConfig.maxResults, (month) => `haku.ar1${month.suffix}`);
+      if (queryWasFull || queriedMonths !== 1 || documents.length >= this.staticConfig.maxResults)
+        throw new Error("Duplicate search is incomplete. No authorization or duplicate override can bypass this; inspect the month manually.");
+      const prefix = `projects/${this.staticConfig.firebaseProjectId}/databases/(default)/documents/kuitit/${scope.customerId}/kuitit/`;
+      if (documents.some((document2) => !document2.name?.startsWith(prefix) || document2.name.slice(prefix.length).includes("/")))
+        throw new Error("Duplicate search returned a record outside the configured company.");
+      const records = documents.map(decodeDocument);
+      if (records.some((record) => localDateNumber(record.fields) === null))
+        throw new Error("Duplicate search contains records without a usable date; refusing preparation.");
+      return {
+        company,
+        complete: true,
+        queriedMonths,
+        records: records.filter((record) => localDateNumber(record.fields) === fullDateNumber(date) && record.fields.poistettu !== true)
+      };
+    }
     async assertStatementNotDuplicate(auth, statementMonth, fileName) {
       const scope = await this.resolveScope(auth);
       const [from, to] = monthBounds(statementMonth);
@@ -1151,6 +1190,749 @@
   }
   var lemonaidReportTypes = Object.freeze(Object.keys(lemonaidReportBackendTypes));
 
+  // src/extension/receipt-dom.ts
+  function receiptDomInMainWorld(request) {
+    const root = globalThis;
+    const visible = (element) => element.getClientRects().length > 0 && getComputedStyle(element).visibility !== "hidden";
+    const companyElements = Array.from(document.querySelectorAll("app-menu .valikko-yrityksen-nimi"));
+    const company = companyElements.find((element) => element.firstChild?.textContent?.trim() === request.company.companyName);
+    const guard = () => {
+      if (!request.watchId && root.__lemonaidReceiptWatch)
+        throw new Error("A previous PDF upload is unresolved in this document. Inspect and reload manually before another preparation.");
+      if (Date.now() >= request.deadline || location.origin !== "https://lemonaid.lemontree.fi" || location.pathname !== request.path)
+        throw new Error("Receipt preparation lost its route or lifetime. No further form changes permitted.");
+      if (!company || !visible(company) || !request.company.companyName)
+        throw new Error("Visible Lemonaid company does not match the authorized company. Open the company menu and verify it.");
+      if (root.__lemonaidReceiptTouched)
+        throw new Error("Concurrent user interaction detected. Inspect Chrome; do not retry.");
+      if (request.watchId && (root.__lemonaidReceiptWatch?.id !== request.watchId || root.__lemonaidReceiptWatch.status.error || Date.now() >= root.__lemonaidReceiptWatch.deadline))
+        throw new Error("Upload observation is unavailable or failed. No further form changes permitted.");
+      if (document.querySelector("mat-dialog-container"))
+        throw new Error("A Lemonaid dialog or accountant lock prevents receipt preparation.");
+    };
+    guard();
+    const editButtons = Array.from(document.querySelectorAll("button")).filter((button) => visible(button) && ["Muokkaa", "Edit"].includes(button.innerText.trim()) && !button.disabled);
+    const inputs = Array.from(document.querySelectorAll('input[type="file"]')).filter((input) => !input.disabled);
+    const snapshot = () => ({
+      path: location.pathname,
+      companyName: request.company.companyName,
+      fields: Array.from(document.querySelectorAll("[formcontrolname]")).map((field) => ({
+        control: field.getAttribute("formcontrolname"),
+        value: field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement || field instanceof HTMLSelectElement ? field.value : field.textContent?.replace(/\s+/g, " ").trim() || "",
+        disabled: field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement || field instanceof HTMLSelectElement ? field.disabled : field.getAttribute("aria-disabled") === "true" || field.classList.contains("ng-disabled")
+      })),
+      choices: Array.from(document.querySelectorAll(".maksutapa-laatikko")).map((card) => ({
+        text: card.innerText.trim(),
+        selected: card.querySelector("img")?.classList.contains("light-blue-background") === true
+      })),
+      previews: Array.from(document.querySelectorAll("[app-tosite-kuva] img")).map((image) => ({
+        source: image.src,
+        loaded: image.complete && image.naturalWidth > 0 && !image.src.includes("/assets/"),
+        pages: image.closest("app-tositteen-pdf-images-box")?.textContent?.replace(/\s+/g, " ").trim() || ""
+      })),
+      errors: Array.from(document.querySelectorAll("mat-error,.error-text,.red-text,[lemon-error],.lemon-error")).some((element) => visible(element) && !!element.innerText.trim()) || !!document.querySelector("form.ng-invalid"),
+      fileInputs: inputs.length,
+      editable: editButtons.length === 1
+    });
+    if (request.command === "edit") {
+      if (editButtons.length !== 1)
+        throw new Error("The exact receipt has no unique available Edit action.");
+      guard();
+      editButtons[0].click();
+    }
+    if (request.command === "upload") {
+      if (!request.watchId || !request.encoded || inputs.length !== 1 || inputs[0].files?.length)
+        throw new Error("No unique empty PDF input exists on the authorized form.");
+      if (!request.baseline || JSON.stringify(snapshot()) !== JSON.stringify(request.baseline))
+        throw new Error("Visible form or existing attachments changed before upload; obtain a new preview.");
+      const binary = atob(request.encoded);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0;i < binary.length; i++)
+        bytes[i] = binary.charCodeAt(i);
+      const transfer = new DataTransfer;
+      transfer.items.add(new File([bytes], request.intent.file.fileName, {
+        type: "application/pdf"
+      }));
+      guard();
+      const markTouched = (event) => {
+        if (event.isTrusted)
+          root.__lemonaidReceiptTouched = true;
+      };
+      for (const event of ["input", "change", "click", "submit"])
+        document.addEventListener(event, markTouched, { capture: true });
+      setTimeout(() => {
+        for (const event of ["input", "change", "click", "submit"])
+          document.removeEventListener(event, markTouched, { capture: true });
+      }, Math.max(0, request.deadline - Date.now()));
+      inputs[0].files = transfer.files;
+      inputs[0].dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    const controls = () => Array.from(document.querySelectorAll("input[formcontrolname],textarea[formcontrolname],select[formcontrolname]"));
+    if (request.command === "fields") {
+      if (!request.watchId || request.intent.recordId)
+        throw new Error("Attachment field editing is forbidden.");
+      const date = request.intent.date;
+      const expected = {
+        pvm: `${date.slice(8, 10)}.${date.slice(5, 7)}.${date.slice(0, 4)}`,
+        summa: request.intent.amount.replace(".", ","),
+        lisatiedot: request.intent.note || ""
+      };
+      const fields = controls();
+      if (Object.keys(expected).some((key) => fields.filter((field) => field.getAttribute("formcontrolname") === key && !field.disabled).length !== 1))
+        throw new Error("The purchase form does not expose the required editable controls.");
+      for (const [key, value] of Object.entries(expected)) {
+        guard();
+        const field = fields.find((element) => element.getAttribute("formcontrolname") === key);
+        const prototype = field instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(prototype, "value").set.call(field, value);
+        for (const event of ["input", "change", "blur"])
+          field.dispatchEvent(new Event(event, { bubbles: true }));
+      }
+      const label = request.intent.paymentSource === "company" ? "Yrityksen tililtä" : "Omalla rahalla";
+      const cards = Array.from(document.querySelectorAll(".maksutapa-laatikko")).filter((card) => card.innerText.trim() === label && visible(card));
+      if (cards.length !== 1)
+        throw new Error("Supported Finnish payment-source card is unavailable.");
+      guard();
+      cards[0].click();
+    }
+    return snapshot();
+  }
+
+  // src/extension/receipt-observer.ts
+  function receiptObserverInMainWorld(command, watch) {
+    const root = globalThis;
+    if (command !== "install") {
+      const state = root.__lemonaidReceiptWatch;
+      if (!state || state.id !== watch.id)
+        throw new Error("Upload observation lost its document identity.");
+      if (command === "status" && !state.intact()) {
+        state.status.error ||= "Upload observation hooks changed. Inspect Chrome; do not retry.";
+        state.status.complete = false;
+        state.stop();
+      }
+      if (Date.now() >= state.deadline) {
+        state.status.error ||= "Upload observation expired. Inspect Chrome; do not retry.";
+        state.stop();
+      }
+      if (command === "stop")
+        state.stop();
+      return { ...state.status };
+    }
+    if (root.__lemonaidReceiptWatch)
+      throw new Error("This document already attempted an upload. Inspect and reload it before another preparation.");
+    if (Date.now() >= watch.deadline)
+      throw new Error("Preparation lifetime expired before upload.");
+    const status = {
+      complete: false,
+      error: null,
+      objectName: null
+    };
+    const proto = XMLHttpRequest.prototype;
+    const originalOpen = proto.open;
+    const originalSend = proto.send;
+    const originalHeader = proto.setRequestHeader;
+    const requests = new WeakMap;
+    let stopped = false;
+    let objectName = null;
+    let session = null;
+    let offset = 0;
+    let busy = false;
+    let started = false;
+    let observedRequests = 0;
+    const listeners = new Map;
+    const fail = (message) => {
+      status.error ||= message;
+      status.complete = false;
+    };
+    const alive = () => {
+      if (stopped || Date.now() >= watch.deadline) {
+        fail("Upload observation expired. Inspect Chrome; do not retry.");
+        return false;
+      }
+      return true;
+    };
+    const storageUrl = (raw) => {
+      try {
+        const url = new URL(raw);
+        return url.origin === "https://firebasestorage.googleapis.com" && url.pathname === "/v0/b/eu-lemonaid.appspot.com/o" ? url : null;
+      } catch {
+        return null;
+      }
+    };
+    const complete = (xhr) => {
+      try {
+        if (xhr.responseText.length > 32768)
+          throw new Error;
+        const metadata = JSON.parse(xhr.responseText);
+        if (metadata.name !== objectName || metadata.bucket !== "eu-lemonaid.appspot.com" || metadata.contentType !== "application/pdf" || String(metadata.size) !== String(watch.file.size) || metadata.md5Hash !== watch.file.md5 || typeof metadata.generation !== "string")
+          throw new Error;
+        status.objectName = objectName;
+        status.complete = !status.error;
+      } catch {
+        fail("Storage completion metadata does not match the authorized PDF.");
+      }
+    };
+    const wrappedOpen = function(method, url, async = true, username, password) {
+      const raw = String(url);
+      if (!stopped && raw.length <= 4096 && storageUrl(raw)) {
+        observedRequests++;
+        if (observedRequests > 128)
+          fail("Storage observation exceeded its bounded request limit.");
+        else
+          requests.set(this, {
+            method: method.toUpperCase(),
+            url: raw,
+            headers: {}
+          });
+      }
+      originalOpen.call(this, method, url, async, username, password);
+    };
+    const wrappedHeader = function(name, value) {
+      const key = name.toLowerCase();
+      if ([
+        "x-goog-upload-protocol",
+        "x-goog-upload-command",
+        "x-goog-upload-offset",
+        "x-goog-upload-header-content-length",
+        "content-type"
+      ].includes(key)) {
+        const request = requests.get(this);
+        if (request)
+          request.headers[key] = value.slice(0, 200);
+      }
+      originalHeader.call(this, name, value);
+    };
+    const wrappedSend = function(body) {
+      const request = requests.get(this);
+      const url = request ? storageUrl(request.url) : null;
+      if (request && url && alive()) {
+        const headers = request.headers;
+        const protocol = headers["x-goog-upload-protocol"];
+        const commandValue = headers["x-goog-upload-command"];
+        let kind = null;
+        let final = false;
+        let bytes = 0;
+        if (request.method !== "POST" || busy || status.complete)
+          fail("Unexpected or concurrent storage operation; refusing completion.");
+        else if (!started && (protocol === "multipart" || protocol === "resumable")) {
+          const name = url.searchParams.get("name") || "";
+          const parts = name.split("/");
+          const original = (parts[2] || "").replace(/\.pdf$/i, "");
+          if (parts.length !== 3 || parts[0] !== watch.customerId || !/^[A-Za-z0-9_-]+$/.test(parts[1] || "") || !/^[A-Za-z0-9_-]+\.pdf$/i.test(parts[2] || "") || watch.folder !== null && parts[1] !== watch.folder || watch.originalIds.includes(original))
+            fail("Storage upload targets a different company, folder, or existing original.");
+          else if (protocol === "multipart" && headers["content-type"]?.startsWith("multipart/related"))
+            kind = "multipart";
+          else if (protocol === "resumable" && commandValue === "start" && headers["x-goog-upload-header-content-length"] === String(watch.file.size))
+            kind = "start";
+          else
+            fail("Unsupported storage upload protocol.");
+          started = true;
+          objectName = name;
+        } else if (session && request.url === session) {
+          bytes = body instanceof Blob ? body.size : body instanceof ArrayBuffer ? body.byteLength : ArrayBuffer.isView(body) ? body.byteLength : -1;
+          final = commandValue === "upload, finalize" || commandValue === "upload,finalize";
+          if (!final && commandValue !== "upload" || headers["x-goog-upload-offset"] !== String(offset) || bytes <= 0 || offset + bytes > watch.file.size || final && offset + bytes !== watch.file.size)
+            fail("Resumable upload has unexpected offsets, bytes, or finalization.");
+          else
+            kind = "chunk";
+        } else
+          fail("Uncorrelated storage operation or SDK retry observed; refusing completion.");
+        if (kind && !status.error) {
+          busy = true;
+          const xhr = this;
+          const onEnd = () => {
+            listeners.delete(xhr);
+            busy = false;
+            if (!alive())
+              return;
+            if (xhr.status !== 200) {
+              fail("Storage upload failed. Inspect Chrome; do not retry.");
+              return;
+            }
+            if (kind === "start") {
+              const next = xhr.getResponseHeader("X-Goog-Upload-URL");
+              if (!next || !storageUrl(next))
+                fail("Resumable upload returned an unsupported session.");
+              else
+                session = next;
+            } else if (kind === "multipart")
+              complete(xhr);
+            else {
+              offset += bytes;
+              if (final)
+                complete(xhr);
+            }
+          };
+          listeners.set(xhr, onEnd);
+          xhr.addEventListener("loadend", onEnd, { once: true });
+        }
+      }
+      originalSend.call(this, body);
+    };
+    const stop = () => {
+      if (stopped)
+        return;
+      stopped = true;
+      clearTimeout(timer);
+      for (const [xhr, listener] of listeners)
+        xhr.removeEventListener("loadend", listener);
+      listeners.clear();
+      if (proto.open === wrappedOpen)
+        proto.open = originalOpen;
+      if (proto.send === wrappedSend)
+        proto.send = originalSend;
+      if (proto.setRequestHeader === wrappedHeader)
+        proto.setRequestHeader = originalHeader;
+      session = null;
+    };
+    const timer = setTimeout(() => {
+      fail("Upload observation expired. Inspect Chrome; do not retry.");
+      stop();
+    }, Math.max(0, watch.deadline - Date.now()));
+    root.__lemonaidReceiptWatch = {
+      id: watch.id,
+      deadline: watch.deadline,
+      status,
+      stop,
+      intact: () => !stopped && proto.open === wrappedOpen && proto.send === wrappedSend && proto.setRequestHeader === wrappedHeader
+    };
+    proto.open = wrappedOpen;
+    proto.send = wrappedSend;
+    proto.setRequestHeader = wrappedHeader;
+    return { ...status };
+  }
+
+  // src/extension/receipt-policy.ts
+  var receiptSideEffects = "Selecting the PDF uploads it to Lemonaid storage and may invoke server PDF processing before Save. Unsaved uploads can remain on the server. The bridge never saves, sends, deletes, or retries an upload. On failure, inspect Chrome before taking further action.";
+  function minorUnits(value) {
+    if (typeof value !== "string" || !/^\d{1,6}(?:[.,]\d{1,2})?$/.test(value))
+      throw new Error("Amount must use a decimal point or comma and at most two decimals.");
+    const [whole = "", fraction = ""] = value.split(/[.,]/);
+    const minor = Number(whole) * 100 + Number(fraction.padEnd(2, "0"));
+    if (minor < 1 || minor > 99999999)
+      throw new Error("Amount must be between 0.01 and 999999.99.");
+    return minor;
+  }
+  function calendarDate(value) {
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value) || new Date(`${value}T12:00:00Z`).toISOString().slice(0, 10) !== value)
+      throw new Error("A Gregorian YYYY-MM-DD date is required.");
+    return value;
+  }
+  function validateReceiptIntent(value, attachment) {
+    const intent = value;
+    const file = intent.file;
+    if (!file || typeof file.fileName !== "string" || !/^[^/\\]{1,251}\.pdf$/i.test(file.fileName) || file.fileName.includes("\x00") || !Number.isSafeInteger(file.size) || file.size < 5 || file.size > 25 * 1024 * 1024 || !/^[a-f0-9]{64}$/.test(file.sha256) || !/^[A-Za-z0-9+/]{22}==$/.test(file.md5))
+      throw new Error("Invalid PDF metadata.");
+    if (typeof intent.confirmed !== "boolean" || typeof intent.allowDuplicate !== "boolean" || typeof intent.allowExistingAttachments !== "boolean" || intent.confirmed !== (typeof intent.authorization === "string"))
+      throw new Error("Explicit preview authorization is required.");
+    if (attachment) {
+      if (!intent.recordId || !/^[A-Za-z0-9_-]{1,160}$/.test(intent.recordId) || intent.date !== null || intent.amount !== null || intent.paymentSource !== null || intent.note !== null || intent.allowDuplicate)
+        throw new Error("Attachment preparation cannot edit notes or accounting details.");
+    } else {
+      calendarDate(intent.date);
+      const today = new Date;
+      const boundary = (months) => {
+        const date = new Date(today.getFullYear(), today.getMonth() + months, 1);
+        const lastDay = new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate();
+        return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(Math.min(today.getDate(), lastDay)).padStart(2, "0")}`;
+      };
+      if (intent.date < boundary(-48) || intent.date > boundary(12))
+        throw new Error("Purchase date is outside the portal's rolling 48-month past / 12-month future window.");
+      minorUnits(intent.amount);
+      if (!["personal", "company"].includes(intent.paymentSource || "") || intent.recordId !== null || intent.allowExistingAttachments || intent.note !== null && (typeof intent.note !== "string" || intent.note.length > 4000))
+        throw new Error("Invalid purchase details.");
+    }
+    return intent;
+  }
+  function canonical(value) {
+    if (Array.isArray(value))
+      return `[${value.map(canonical).join(",")}]`;
+    if (value && typeof value === "object")
+      return `{${Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(",")}}`;
+    return JSON.stringify(value) ?? "null";
+  }
+  function intentBinding(intent) {
+    const {
+      confirmed: _confirmed,
+      authorization: _authorization,
+      ...details
+    } = intent;
+    return canonical(details);
+  }
+  function assessReceipt(intent, snapshot) {
+    const blockers = [];
+    const duplicates = [];
+    if (intent.recordId) {
+      const record = snapshot.record;
+      if (!record || record.id !== intent.recordId)
+        throw new Error("Exact attachment target is missing.");
+      if (!["purchase", "purchase-invoice"].includes(snapshot.category || ""))
+        throw new Error("Attachment preparation supports only purchase and purchase-invoice records. Other categories lack validated completion evidence.");
+      if (record.fields.poistettu === true || record.fields.l || record.fields.lukittu === true)
+        throw new Error("Deleted or locked receipts cannot receive attachments.");
+      if (typeof record.fields.kuvakansio !== "string" || !/^[A-Za-z0-9_-]+$/.test(record.fields.kuvakansio))
+        throw new Error("Target has no supported original storage folder.");
+      if (Object.keys(record.fields.alkuperaiset || {}).length && !intent.allowExistingAttachments)
+        blockers.push("Existing originals require --allow-existing-attachments and a new preview.");
+    } else {
+      if (snapshot.complete !== true || snapshot.queriedMonths !== 1 || !Array.isArray(snapshot.records))
+        throw new Error("Duplicate search is incomplete; overrides cannot bypass it.");
+      for (const record of snapshot.records) {
+        const amount = record.fields.sum ?? record.fields.summa;
+        if (typeof amount !== "number" || !Number.isFinite(amount))
+          throw new Error("Duplicate search contains an unusable amount; refusing preparation.");
+        if (Math.abs(amount * 100 - Math.round(amount * 100)) > 0.000001)
+          throw new Error("Duplicate search contains an imprecise amount; refusing preparation.");
+        if (Math.abs(Math.round(amount * 100)) === minorUnits(intent.amount))
+          duplicates.push(record);
+      }
+      if (duplicates.length && !intent.allowDuplicate)
+        blockers.push("Same-date, same-amount receipts require --allow-duplicate and a new preview.");
+    }
+    return { blockers, duplicates };
+  }
+
+  class ReceiptAuthorizations {
+    preview = null;
+    issue(intent, snapshot, tabId, now = Date.now()) {
+      const token = crypto.randomUUID();
+      this.preview = {
+        token,
+        binding: intentBinding(intent),
+        snapshot: canonical(snapshot),
+        tabId,
+        expires: now + 600000
+      };
+      return token;
+    }
+    consume(intent, snapshot, tabId, now = Date.now()) {
+      const preview = this.preview;
+      this.preview = null;
+      if (!preview || !intent.confirmed || preview.token !== intent.authorization || now >= preview.expires || preview.tabId !== tabId || preview.binding !== intentBinding(intent) || preview.snapshot !== canonical(snapshot))
+        throw new Error("Preview expired or file, company, tab, target, details, or duplicate inventory changed. Obtain a new preview; no upload attempted.");
+    }
+    clear() {
+      this.preview = null;
+    }
+  }
+
+  // src/extension/receipt-service.ts
+  var delay = () => new Promise((resolve) => setTimeout(resolve, 250));
+  function verifyAttachmentFields(dom, snapshot) {
+    const fields = snapshot.record.fields;
+    const date = fields.localPvm;
+    const expectedDate = date && `${String(date.day).padStart(2, "0")}.${String(date.month).padStart(2, "0")}.${date.year}`;
+    const get = (control) => dom.fields.find((field) => field.control === control)?.value;
+    const money = get("summa")?.replace(/\s/g, "").replace(",", ".");
+    if (!expectedDate || get("tositteenPvm") !== expectedDate || !money || Number(money) !== (fields.sum ?? fields.summa) || get("lisatiedot") !== (fields.selite || "") || dom.errors)
+      throw new Error("Visible attachment fields do not match the exact authorized transaction, or the form is invalid.");
+    const source = fields.maksutapa === 1 ? "Yrityksen tililtä" : fields.maksutapa === 2 ? "Omalla rahalla" : null;
+    if (source && dom.choices.length && (dom.choices.filter((card) => card.selected).length !== 1 || !dom.choices.some((card) => card.selected && card.text === source)))
+      throw new Error("Visible payment source differs from the authorized transaction.");
+    const vat = dom.fields.find((field) => field.control === "alvVahennysoikeus");
+    if (vat && Number(vat.value.replace(/[%\s]/g, "").replace(",", ".")) !== fields.alvVahennysoikeus)
+      throw new Error("Visible VAT details differ from the authorized transaction.");
+  }
+  function verifyPreparedDom(intent, before, after) {
+    if (after.errors || before.companyName !== after.companyName || after.path !== (intent.recordId ? `/tositteet/muokkaus/${intent.recordId}` : "/tositteet/osto/luo"))
+      throw new Error("Prepared form has errors or lost company/target identity.");
+    const oldSources = new Set(before.previews.map((preview) => preview.source));
+    if (!before.previews.every((preview) => after.previews.some((next) => canonical(next) === canonical(preview))) || after.previews.filter((preview) => !oldSources.has(preview.source) && preview.loaded).length !== 1 || after.previews.length !== before.previews.length + 1)
+      throw new Error("Expected one new loaded PDF original preview with existing previews preserved.");
+    if (intent.recordId) {
+      if (canonical(before.fields) !== canonical(after.fields) || canonical(before.choices) !== canonical(after.choices))
+        throw new Error("Attachment preparation changed existing details or category controls.");
+    } else {
+      const get = (control) => after.fields.find((field) => field.control === control && !field.disabled)?.value;
+      const date = intent.date;
+      if (get("pvm") !== `${date.slice(8, 10)}.${date.slice(5, 7)}.${date.slice(0, 4)}` || minorUnits(get("summa")) !== minorUnits(intent.amount) || get("lisatiedot") !== (intent.note || "") || after.choices.filter((card) => card.selected).length !== 1 || !after.choices.some((card) => card.selected && card.text === (intent.paymentSource === "company" ? "Yrityksen tililtä" : "Omalla rahalla")))
+        throw new Error("Requested purchase fields or payment source failed readback.");
+    }
+  }
+
+  class ReceiptService {
+    session;
+    tabs;
+    api;
+    authorizations = new ReceiptAuthorizations;
+    active = false;
+    cancelled = false;
+    activeConfig = null;
+    unresolvedDocument = null;
+    constructor(session, tabs, api) {
+      this.session = session;
+      this.tabs = tabs;
+      this.api = api;
+    }
+    get busy() {
+      return this.active;
+    }
+    clear() {
+      this.authorizations.clear();
+      this.cancelled = true;
+    }
+    check(deadline) {
+      if (this.cancelled || !this.session.optionalConfig || this.activeConfig !== this.session.optionalConfig || Date.now() >= deadline)
+        throw new Error("Receipt operation lifetime expired. Inspect Chrome; do not retry.");
+    }
+    async pin(tabId) {
+      const results = await chrome.scripting.executeScript({
+        target: { tabId },
+        world: "MAIN",
+        func: () => ({ path: location.pathname, origin: location.origin })
+      });
+      const result = results[0];
+      if (!result?.documentId || result.result?.origin !== "https://lemonaid.lemontree.fi")
+        throw new Error("Receipt tab identity is unavailable.");
+      return { tabId, documentId: result.documentId, path: result.result.path };
+    }
+    async snapshot(pin, intent) {
+      const auth = await this.tabs.requestAuth(pin.tabId, pin.documentId);
+      return await this.api.receiptPreparationSnapshot(auth, intent);
+    }
+    async run(action, params, bytes, operationDeadline = Date.now() + 90000) {
+      if (this.active)
+        throw new Error("Another receipt operation is unresolved.");
+      this.active = true;
+      this.cancelled = false;
+      this.activeConfig = this.session.optionalConfig;
+      const deadline = Math.min(operationDeadline, Date.now() + 90000);
+      let watch = null;
+      let pin = null;
+      let uploaded = false;
+      try {
+        if (!["receipts.prepare", "receipts.attachment.prepare"].includes(action))
+          throw new Error("Unsupported receipt action.");
+        const attachment = action === "receipts.attachment.prepare";
+        this.session.requireCapabilities("receipts.read", attachment ? "receipts.attachments.write" : "receipts.write");
+        const intent = validateReceiptIntent(params, attachment);
+        pin = await this.pin(this.tabs.receiptTab());
+        if (pin.documentId === this.unresolvedDocument)
+          throw new Error("A previous preparation is unresolved in this document. Inspect the unsaved form and reload manually before another operation.");
+        const snapshot = await this.snapshot(pin, intent);
+        this.check(deadline);
+        let uploadBaseline = null;
+        const dom = async (command, path2, encoded) => {
+          this.check(deadline);
+          const results = await chrome.scripting.executeScript({
+            target: { tabId: pin.tabId, documentIds: [pin.documentId] },
+            world: "MAIN",
+            func: receiptDomInMainWorld,
+            args: [
+              {
+                command,
+                company: snapshot.company,
+                path: path2,
+                deadline,
+                watchId: watch?.id || null,
+                intent,
+                ...encoded ? { encoded } : {},
+                ...command === "upload" && uploadBaseline ? { baseline: uploadBaseline } : {}
+              }
+            ]
+          });
+          if (!results[0]?.result)
+            throw new Error("Receipt form lost its pinned document.");
+          return results[0].result;
+        };
+        await dom("inspect", pin.path);
+        const assessment = assessReceipt(intent, snapshot);
+        if (!intent.confirmed) {
+          const token = assessment.blockers.length ? null : this.authorizations.issue(intent, snapshot, pin.tabId);
+          return {
+            dryRun: true,
+            prepared: false,
+            saved: false,
+            file: intent.file,
+            company: snapshot.company,
+            purchase: attachment ? null : {
+              date: intent.date,
+              amount: intent.amount,
+              paymentSource: intent.paymentSource,
+              note: intent.note
+            },
+            target: snapshot.record ? {
+              id: snapshot.record.id,
+              category: snapshot.category,
+              date: snapshot.record.fields.localPvm,
+              amount: snapshot.record.fields.sum ?? snapshot.record.fields.summa,
+              paymentSource: snapshot.record.fields.maksutapa,
+              payee: snapshot.record.fields.w || snapshot.record.fields.el || null,
+              note: snapshot.record.fields.selite || null,
+              originals: snapshot.record.fields.alkuperaiset || {},
+              record: snapshot.record
+            } : null,
+            category: snapshot.category || "purchase",
+            duplicateSearchComplete: attachment ? null : true,
+            duplicates: assessment.duplicates,
+            blockers: assessment.blockers,
+            authorization: token,
+            sideEffects: receiptSideEffects,
+            next: "Review the local PDF and these exact details. Repeat unchanged with --yes --authorization TOKEN. Changed override flags require a fresh preview."
+          };
+        }
+        this.authorizations.consume(intent, snapshot, pin.tabId);
+        if (assessment.blockers.length)
+          throw new Error(assessment.blockers.join(" "));
+        if (!bytes || bytes.length !== intent.file.size)
+          throw new Error("Authorized PDF transfer is missing.");
+        const digest = await crypto.subtle.digest("SHA-256", new Uint8Array(bytes));
+        if (Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("") !== intent.file.sha256)
+          throw new Error("Authorized PDF checksum changed before browser preparation.");
+        if (/\/luo$|\/muokkaus\//.test(pin.path))
+          throw new Error("An unsaved form is already open. Inspect and leave it manually before preparing another PDF.");
+        const path = attachment ? `/tositteet/osto/${intent.recordId}` : "/tositteet/osto";
+        this.check(deadline);
+        await chrome.tabs.update(pin.tabId, {
+          url: `https://lemonaid.lemontree.fi${path}`,
+          active: true
+        });
+        let opened = false;
+        while (Date.now() < deadline - 60000) {
+          const next = await this.pin(pin.tabId);
+          if (next.path === path) {
+            pin = next;
+            try {
+              const state = await dom("inspect", path);
+              if (attachment ? state.editable : state.fileInputs === 1) {
+                opened = true;
+                break;
+              }
+            } catch {}
+          }
+          await delay();
+        }
+        if (!opened)
+          throw new Error("Exact receipt route did not open. Missing, redirected, and locked targets are unsupported.");
+        if (attachment) {
+          await dom("edit", path);
+          pin.path = `/tositteet/muokkaus/${intent.recordId}`;
+          let editing = false;
+          while (Date.now() < deadline - 55000) {
+            const current = await this.pin(pin.tabId);
+            if (current.documentId !== pin.documentId)
+              throw new Error("Edit navigation replaced the authorized document.");
+            if (current.path === pin.path) {
+              editing = true;
+              break;
+            }
+            await delay();
+          }
+          if (!editing)
+            throw new Error("Receipt is locked or the exact editor did not open.");
+        } else
+          pin.path = path;
+        const baseline = await dom("inspect", pin.path);
+        uploadBaseline = baseline;
+        if (baseline.fileInputs !== 1 || attachment && baseline.previews.some((preview) => !preview.loaded))
+          throw new Error("The exact form or its existing originals are not ready.");
+        if (attachment)
+          verifyAttachmentFields(baseline, snapshot);
+        else if (baseline.previews.length)
+          throw new Error("Purchase upload page has unexpected existing previews.");
+        const refreshed = await this.snapshot(pin, intent);
+        this.check(deadline);
+        if (canonical(refreshed) !== canonical(snapshot))
+          throw new Error("Company, target, or duplicate inventory changed before upload. Obtain a fresh preview.");
+        watch = {
+          id: crypto.randomUUID(),
+          deadline,
+          customerId: snapshot.company.customerId,
+          folder: attachment ? String(snapshot.record.fields.kuvakansio) : null,
+          originalIds: Object.keys(snapshot.record?.fields.alkuperaiset || {}),
+          file: intent.file
+        };
+        await chrome.scripting.executeScript({
+          target: { tabId: pin.tabId, documentIds: [pin.documentId] },
+          world: "MAIN",
+          func: receiptObserverInMainWorld,
+          args: ["install", watch]
+        });
+        let binary = "";
+        for (let offset = 0;offset < bytes.length; offset += 8192)
+          binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
+        this.unresolvedDocument = pin.documentId;
+        uploaded = true;
+        await dom("upload", pin.path, btoa(binary));
+        const finalPath = attachment ? pin.path : "/tositteet/osto/luo";
+        let prepared = null;
+        let filled = false;
+        while (Date.now() < deadline) {
+          const current = await this.pin(pin.tabId);
+          if (current.documentId !== pin.documentId || ![pin.path, finalPath].includes(current.path))
+            throw new Error("Company or target navigation interrupted the upload.");
+          const observed = await chrome.scripting.executeScript({
+            target: { tabId: pin.tabId, documentIds: [pin.documentId] },
+            world: "MAIN",
+            func: receiptObserverInMainWorld,
+            args: ["status", watch]
+          });
+          const status = observed[0]?.result;
+          if (!status || status.error)
+            throw new Error(status?.error || "Upload observer disappeared.");
+          if (current.path === finalPath) {
+            let state = await dom("inspect", finalPath);
+            if (status.complete && state.previews.length === baseline.previews.length + 1 && state.previews.every((preview) => preview.loaded)) {
+              if (!attachment && !filled) {
+                await dom("fields", finalPath);
+                filled = true;
+                await delay();
+                state = await dom("inspect", finalPath);
+              }
+              verifyPreparedDom(intent, baseline, state);
+              prepared = state;
+              break;
+            }
+          }
+          await delay();
+        }
+        if (!prepared)
+          throw new Error("Upload or PDF parsing did not complete before the deadline.");
+        const finalSnapshot = await this.snapshot(pin, intent);
+        this.check(deadline);
+        if (canonical(finalSnapshot) !== canonical(snapshot))
+          throw new Error("Company, target, or duplicate inventory changed during preparation.");
+        const readback = await dom("inspect", finalPath);
+        verifyPreparedDom(intent, baseline, readback);
+        const finalUpload = await chrome.scripting.executeScript({
+          target: { tabId: pin.tabId, documentIds: [pin.documentId] },
+          world: "MAIN",
+          func: receiptObserverInMainWorld,
+          args: ["status", watch]
+        });
+        if (!finalUpload[0]?.result?.complete || finalUpload[0].result.error)
+          throw new Error("Correlated upload completion was lost.");
+        return {
+          prepared: true,
+          saved: false,
+          company: snapshot.company,
+          recordId: intent.recordId,
+          file: intent.file,
+          path: finalPath,
+          fields: readback.fields,
+          storageUploadCompleted: true,
+          newOriginalId: finalUpload[0].result.objectName?.split("/").at(-1)?.replace(/\.pdf$/i, ""),
+          sideEffects: receiptSideEffects,
+          next: "Inspect the PDF and all details in Chrome. Save manually only if correct."
+        };
+      } catch (error) {
+        throw new Error(`${error instanceof Error ? error.message : "Receipt preparation failed."}${uploaded ? ` Upload may have reached storage. ${receiptSideEffects}` : " No bridge upload was attempted."}`);
+      } finally {
+        if (watch && pin) {
+          try {
+            await chrome.scripting.executeScript({
+              target: { tabId: pin.tabId, documentIds: [pin.documentId] },
+              world: "MAIN",
+              func: receiptObserverInMainWorld,
+              args: ["stop", watch]
+            });
+          } catch {}
+        }
+        this.active = false;
+      }
+    }
+  }
+
   // src/extension/session.ts
   var businessIdPattern = /^\d{7}-\d$/;
   var buildIdPattern = /^[0-9a-f]{64}$/;
@@ -1255,7 +2037,7 @@
     start(message, maxFileBytes, now) {
       if (this.active)
         throw new StatementTransferError("Another statement transfer is active.", message.id);
-      if (typeof message.statementMonth !== "string" || !/^\d{4}-(0[1-9]|1[0-2])$/.test(message.statementMonth))
+      if (!message.receipt && (typeof message.statementMonth !== "string" || !/^\d{4}-(0[1-9]|1[0-2])$/.test(message.statementMonth)))
         throw new StatementTransferError("Statement month is invalid.", message.id);
       if (!Number.isSafeInteger(message.size) || message.size < 1 || message.size > maxFileBytes)
         throw new StatementTransferError("Statement size is outside the configured limit.", message.id);
@@ -1269,7 +2051,7 @@
       this.active = {
         transfer: {
           id: message.id,
-          statementMonth: message.statementMonth,
+          statementMonth: typeof message.statementMonth === "string" ? message.statementMonth : "",
           fileName: message.fileName,
           mimeType: message.mimeType,
           size: message.size,
@@ -1354,12 +2136,17 @@
     reconnectTimer = null;
     statementExpiryTimer = null;
     statementTransfers = new StatementTransferLifecycle;
+    receiptTransfers = new StatementTransferLifecycle;
+    receiptTransfer = null;
+    receiptExpiry = null;
+    receipts;
     constructor(staticConfig, session, tabs, commands, api) {
       this.staticConfig = staticConfig;
       this.session = session;
       this.tabs = tabs;
       this.commands = commands;
       this.api = api;
+      this.receipts = new ReceiptService(session, tabs, api);
     }
     connect() {
       if (this.nativePort || this.tabs.size === 0)
@@ -1380,6 +2167,11 @@
       this.nativePort = null;
       this.session.clear();
       this.statementTransfers.cancel();
+      this.receiptTransfers.cancel();
+      this.receiptTransfer = null;
+      this.receipts.clear();
+      if (this.receiptExpiry)
+        clearTimeout(this.receiptExpiry);
       this.clearStatementExpiry();
       if (this.tabs.size > 0 && this.reconnectTimer === null) {
         this.reconnectTimer = self.setTimeout(() => {
@@ -1500,7 +2292,83 @@
       if (!requestIdPattern.test(message.id || ""))
         return;
       const id = message.id;
+      if (message.type === "receipt_start") {
+        try {
+          if (this.receipts.busy || this.statementTransfers.hasActiveTransfer() || this.receiptTransfers.hasActiveTransfer())
+            throw new Error("Another PDF preparation is unresolved.");
+          if (!["receipts.prepare", "receipts.attachment.prepare"].includes(message.action || ""))
+            throw new Error("Unsupported receipt transfer action.");
+          this.session.requireCapabilities(...requiredCapabilities(message.action));
+          this.receiptTransfers.start({
+            id,
+            receipt: true,
+            fileName: message.fileName,
+            mimeType: message.mimeType,
+            size: message.size,
+            sha256: message.sha256,
+            chunkCount: message.chunkCount
+          }, this.session.config.maxFileBytes, Date.now());
+          this.receiptTransfer = {
+            id,
+            deadline: Date.now() + 90000,
+            action: message.action,
+            params: message.params || {}
+          };
+          this.receiptExpiry = setTimeout(() => {
+            const expired = this.receiptTransfers.expire(Date.now());
+            if (expired) {
+              this.receiptTransfer = null;
+              this.postResult(expired, false, "Receipt transfer expired; no upload attempted.");
+            }
+          }, statementTransferExpiryMs);
+        } catch (error) {
+          this.postResult(id, false, error);
+        }
+        return;
+      }
+      if (message.type === "receipt_chunk") {
+        try {
+          this.receiptTransfers.append(id, message.index, message.data, Date.now());
+        } catch (error) {
+          this.postResult(id, false, error);
+        }
+        return;
+      }
+      if (message.type === "receipt_end") {
+        const receipt = this.receiptTransfer;
+        try {
+          if (!receipt || receipt.id !== id)
+            throw new Error("Receipt transfer identity mismatch.");
+          const file = this.receiptTransfers.complete(id, Date.now());
+          if (this.receiptExpiry)
+            clearTimeout(this.receiptExpiry);
+          const metadata = receipt.params.file;
+          if (metadata?.sha256 !== file.sha256 || metadata.size !== file.size || metadata.fileName !== file.fileName)
+            throw new Error("Receipt transfer differs from authorized metadata.");
+          const port = this.nativePort;
+          verifyStatementTransfer(file).then((bytes) => {
+            if (this.nativePort !== port || this.receiptTransfer !== receipt)
+              throw new Error("Receipt transfer was cancelled by a native connection change.");
+            return this.receipts.run(receipt.action, receipt.params, bytes, receipt.deadline);
+          }).then((data) => this.postResult(id, true, data)).catch((error) => this.postResult(id, false, error)).finally(() => {
+            this.receiptTransfers.finish(id);
+            this.receiptTransfer = null;
+          });
+        } catch (error) {
+          this.receiptTransfers.finish(id);
+          this.postResult(id, false, error);
+        }
+        return;
+      }
       if (message.type === messageType.command) {
+        if (message.action === "receipts.prepare" || message.action === "receipts.attachment.prepare") {
+          if (this.statementTransfers.hasActiveTransfer() || this.receiptTransfers.hasActiveTransfer()) {
+            this.postResult(id, false, "Another PDF preparation is unresolved.");
+            return;
+          }
+          this.receipts.run(message.action, message.params || {}).then((data) => this.postResult(id, true, data)).catch((error) => this.postResult(id, false, error));
+          return;
+        }
         if (message.action === "receipts.pdf.download" || message.action === "invoices.pdf.download" || message.action === "invoices.attachment.download" || message.action === "reports.pdf.download" || message.action === "documents.pdf.download" || message.action === "payroll.file.download") {
           this.streamDownload(id, message).catch((error) => this.postResult(id, false, error));
           return;
@@ -1510,6 +2378,8 @@
       }
       if (message.type === messageType.statementStart) {
         try {
+          if (this.receipts.busy || this.receiptTransfers.hasActiveTransfer())
+            throw new Error("Another PDF preparation is unresolved.");
           this.statementTransfers.start({
             id,
             statementMonth: message.statementMonth,
@@ -1718,14 +2588,19 @@
         return entry;
       return null;
     }
-    async requestAuth() {
-      const tab = this.configuredTab();
+    receiptTab() {
+      if (this.connections.size !== 1 || !this.session.optionalConfig)
+        throw new Error("Receipt preparation requires exactly one connected Lemonaid tab.");
+      return this.connections.keys().next().value;
+    }
+    async requestAuth(pinnedTabId, documentId) {
+      const tab = pinnedTabId === undefined ? this.configuredTab() : this.connections.has(pinnedTabId) ? [pinnedTabId, this.connections.get(pinnedTabId)] : null;
       if (!tab) {
         throw new Error("Open the configured signed-in Lemonaid tab in Chrome.");
       }
       const [tabId, connection] = tab;
       const results = await chrome.scripting.executeScript({
-        target: { tabId },
+        target: documentId ? { tabId, documentIds: [documentId] } : { tabId },
         world: "MAIN",
         func: readFirebaseAuthInMainWorld
       });
@@ -1749,6 +2624,13 @@
       if (!tab)
         throw new Error("Open the configured Lemonaid tab in Chrome.");
       const [tabId] = tab;
+      const priorReceipt = await chrome.scripting.executeScript({
+        target: { tabId },
+        world: "MAIN",
+        func: () => Boolean(globalThis.__lemonaidReceiptWatch)
+      });
+      if (priorReceipt[0]?.result !== false)
+        throw new Error("A receipt preparation is unresolved. Inspect and reload the tab manually before preparing a bank statement.");
       await chrome.tabs.update(tabId, {
         url: `${this.staticConfig.portalOrigin}/tositteet/tiliote`,
         active: true
