@@ -21,7 +21,18 @@
             pname = cargoToml.package.name;
             version = cargoToml.package.version;
             src = ./.;
-            cargoLock.lockFile = ./Cargo.lock;
+            cargoDeps = (pkgs.rustPlatform.importCargoLock.override {
+              fetchurl = args:
+                let
+                  crate = builtins.match
+                    "https://crates.io/api/v1/crates/([^/]+)/([^/]+)/download"
+                    args.url;
+                in
+                pkgs.fetchurl (args // pkgs.lib.optionalAttrs (crate != null) {
+                  # Keep Cargo.lock checksums while fetching immutable archives directly.
+                  url = "https://static.crates.io/crates/${builtins.elemAt crate 0}/${builtins.elemAt crate 0}-${builtins.elemAt crate 1}.crate";
+                });
+            }) { lockFile = ./Cargo.lock; };
             doCheck = false;
 
             meta = with pkgs.lib; {
