@@ -33,13 +33,30 @@ struct HostProcess {
 
 impl HostProcess {
     fn spawn() -> Self {
+        Self::spawn_with_receipts(false)
+    }
+
+    fn spawn_with_receipts(receipts: bool) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let config_path = directory.path().join("config.json");
         let config = BridgeConfig {
             business_id: "1234567-8".into(),
             extension_build_id: "b".repeat(64),
-            capabilities: vec!["profile.read".into()],
-            upload_roots: vec![],
+            capabilities: if receipts {
+                vec![
+                    "profile.read".into(),
+                    "receipts.read".into(),
+                    "receipts.write".into(),
+                    "receipts.attachments.write".into(),
+                ]
+            } else {
+                vec!["profile.read".into()]
+            },
+            upload_roots: if receipts {
+                vec![directory.path().to_owned()]
+            } else {
+                vec![]
+            },
             export_roots: vec![],
             extension_directory: None,
             max_file_bytes: 25 * 1024 * 1024,
@@ -99,6 +116,17 @@ impl HostProcess {
     }
 
     fn read_native(&mut self) -> Value {
+        use std::os::fd::AsRawFd;
+        let mut poll = libc::pollfd {
+            fd: self.stdout.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(
+            unsafe { libc::poll(&mut poll, 1, 15000) },
+            1,
+            "native output timed out"
+        );
         let mut header = [0_u8; 4];
         self.stdout.read_exact(&mut header).unwrap();
         let size = u32::from_le_bytes(header) as usize;
@@ -341,4 +369,253 @@ fn signed_value(action: &str, params: Value, nonce: String) -> Value {
         "params": wire.params,
         "mac": hex::encode(mac.finalize().into_bytes()),
     })
+}
+
+fn receipt_pdf(size: Option<usize>) -> Vec<u8> {
+    use lopdf::{Document, Stream, dictionary};
+    let mut doc = Document::with_version("1.4");
+    let pages = doc.new_object_id();
+    let page = doc.add_object(dictionary! {"Type"=>"Page", "Parent"=>pages, "MediaBox"=>vec![0.into(),0.into(),100.into(),100.into()]});
+    doc.objects.insert(
+        pages,
+        dictionary! {"Type"=>"Pages", "Kids"=>vec![page.into()], "Count"=>1}.into(),
+    );
+    let catalog = doc.add_object(dictionary! {"Type"=>"Catalog", "Pages"=>pages});
+    doc.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    if let Some(size) = size {
+        let padding = doc.new_object_id();
+        let mut length = size - 1000;
+        for _ in 0..4 {
+            doc.objects.insert(
+                padding,
+                Stream::new(dictionary! {}, vec![b' '; length]).into(),
+            );
+            bytes.clear();
+            doc.save_to(&mut bytes).unwrap();
+            if bytes.len() == size {
+                break;
+            }
+            length = (length as isize + size as isize - bytes.len() as isize) as usize;
+        }
+        assert_eq!(bytes.len(), size);
+    } else {
+        doc.save_to(&mut bytes).unwrap();
+    }
+    bytes
+}
+
+impl HostProcess {
+    fn cli(&self, arguments: &[&str]) -> Child {
+        Command::new(env!("CARGO_BIN_EXE_lemonaid"))
+            .args(arguments)
+            .env(
+                "LEMONAID_AGENT_BRIDGE_CONFIG",
+                self._directory.path().join("config.json"),
+            )
+            .env("TMPDIR", self._directory.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn assert_no_native(&self) {
+        use std::os::fd::AsRawFd;
+        let mut poll = libc::pollfd {
+            fd: self.stdout.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(
+            unsafe { libc::poll(&mut poll, 1, 100) },
+            0,
+            "unexpected native forwarding"
+        );
+    }
+
+    fn finish_receipt(&mut self, id: &Value) {
+        self.send_native(&json!({"type":"result", "id":id, "ok":true,
+            "data":{"authorization":"11111111-1111-4111-8111-111111111111", "file":{}}}));
+    }
+}
+
+fn cli_result(mut child: Child, success: bool) -> std::process::Output {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("isolated CLI failed to complete");
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.success(), success, "{:?}", output);
+    output
+}
+
+#[test]
+fn isolated_receipt_cli_previews_transfers_full_size_and_recovers_after_rejection() {
+    use base64::Engine;
+    use sha2::Digest;
+    let mut host = HostProcess::spawn_with_receipts(true);
+    let path = host._directory.path().join("receipt.pdf");
+    fs::write(&path, receipt_pdf(None)).unwrap();
+    let file = path.to_str().unwrap();
+    let create = [
+        "receipts",
+        "create",
+        "--file",
+        file,
+        "--date",
+        "2026-09-12",
+        "--amount",
+        "1.23",
+        "--payment-source",
+        "company",
+    ];
+    let cli = host.cli(&create);
+    let preview = host.read_native();
+    assert_eq!(preview["type"], "command");
+    assert_eq!(preview["params"]["file"]["pages"], 1);
+    assert!(preview["params"].get("filePath").is_none());
+    host.assert_no_native();
+    host.finish_receipt(&preview["id"]);
+    let output = cli_result(cli, true);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["file"]["filePath"],
+        file
+    );
+
+    // Rewriting the same inode must bind the confirmed intent to new bytes.
+    let bytes = receipt_pdf(Some(25 * 1024 * 1024));
+    fs::write(&path, &bytes).unwrap();
+    let args: Vec<_> = create
+        .into_iter()
+        .chain([
+            "--yes",
+            "--authorization",
+            "11111111-1111-4111-8111-111111111111",
+        ])
+        .collect();
+    let cli = host.cli(&args);
+    let start = host.read_native();
+    assert_eq!(start["type"], "receipt_start");
+    assert_ne!(start["sha256"], preview["params"]["file"]["sha256"]);
+    assert_eq!(start["sha256"], start["params"]["file"]["sha256"]);
+    assert_eq!(start["sha256"], hex::encode(Sha256::digest(&bytes)));
+    assert_eq!(
+        start["params"]["file"]["md5"],
+        base64::engine::general_purpose::STANDARD.encode(md5::Md5::digest(&bytes))
+    );
+    let mut transferred = Vec::new();
+    for index in 0..start["chunkCount"].as_u64().unwrap() {
+        let chunk = host.read_native();
+        assert_eq!(chunk["type"], "receipt_chunk");
+        assert_eq!(chunk["index"], index);
+        transferred.extend(
+            base64::engine::general_purpose::STANDARD
+                .decode(chunk["data"].as_str().unwrap())
+                .unwrap(),
+        );
+    }
+    assert_eq!(transferred, bytes);
+    assert_eq!(
+        host.read_native(),
+        json!({"type":"receipt_end", "id":start["id"]})
+    );
+    host.finish_receipt(&start["id"]);
+    cli_result(cli, true);
+
+    for bytes in [b"not a PDF".as_slice(), b"%PDF-1.4 malformed"] {
+        fs::write(&path, bytes).unwrap();
+        cli_result(host.cli(&create), false);
+        host.assert_no_native();
+    }
+    fs::write(&path, receipt_pdf(None)).unwrap();
+    let cli = host.cli(&[
+        "receipts",
+        "attach",
+        "--file",
+        file,
+        "--id",
+        "11111111-1111-4111-8111-111111111111",
+    ]);
+    let preview = host.read_native();
+    assert_eq!(preview["action"], "receipts.attach");
+    assert_eq!(preview["type"], "command");
+    host.finish_receipt(&preview["id"]);
+    cli_result(cli, true);
+    host.assert_no_native();
+    host.close_input();
+    host.wait_for_exit();
+}
+
+#[test]
+fn native_runtime_cancels_a_real_blocked_open_then_routes_doctor_and_later_preview() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut host = HostProcess::spawn_with_receipts(true);
+    let path = host._directory.path().join("blocked.pdf");
+    let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let request = signed_value(
+        "receipts.create",
+        json!({"filePath":path, "date":"2026-09-12", "amount":"1.23", "paymentSource":"company", "confirmed":false, "allowDuplicate":false, "allowExistingAttachments":false}),
+        "d".repeat(32),
+    );
+    let mut socket = host.request_value(&request);
+    host.assert_no_native();
+    host.send_native(
+        &json!({"type":"result", "id":request["id"], "ok":false, "error":"synthetic cancellation"}),
+    );
+    assert_eq!(
+        read_socket_response(&mut socket)["error"],
+        "synthetic cancellation"
+    );
+    let release = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&path)
+        .unwrap();
+    drop(release);
+    host.assert_no_native();
+    let doctor = sign_request(SECRET, Action::Doctor(EmptyParams {})).unwrap();
+    let mut socket = host.request(&doctor);
+    assert_eq!(host.read_native()["id"], doctor.id);
+    host.send_native(&json!({"type":"result", "id":doctor.id, "ok":true, "data":{}}));
+    assert_eq!(read_socket_response(&mut socket)["ok"], true);
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, receipt_pdf(None)).unwrap();
+    let request = signed_value("receipts.create", request["params"].clone(), "e".repeat(32));
+    let mut socket = host.request_value(&request);
+    let preview = host.read_native();
+    assert_eq!(preview["type"], "command");
+    host.finish_receipt(&preview["id"]);
+    assert_eq!(read_socket_response(&mut socket)["ok"], true);
+    host.assert_no_native();
+    host.close_input();
+    host.wait_for_exit();
+}
+
+#[test]
+fn native_shutdown_cancels_receipt_preparation_without_waiting_for_fifo_release() {
+    let mut host = HostProcess::spawn_with_receipts(true);
+    let path = host._directory.path().join("blocked.pdf");
+    let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let request = signed_value(
+        "receipts.create",
+        json!({"filePath":path, "date":"2026-09-12", "amount":"1.23", "paymentSource":"company", "confirmed":false, "allowDuplicate":false, "allowExistingAttachments":false}),
+        "f".repeat(32),
+    );
+    let mut socket = host.request_value(&request);
+    host.assert_no_native();
+    host.close_input();
+    assert_eq!(read_socket_response(&mut socket)["error"], CLOSED_ERROR);
+    host.wait_for_exit();
+    let mut output = Vec::new();
+    host.stdout.read_to_end(&mut output).unwrap();
+    assert!(output.is_empty());
 }

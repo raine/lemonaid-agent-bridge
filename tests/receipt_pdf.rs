@@ -110,39 +110,71 @@ fn isolated_parser_refuses_large_compressed_page_content_and_cyclic_tree() {
     assert!(!inspect(&bytes).status.success());
 }
 
-#[test]
-fn parser_pipe_wrapper_kills_reaps_and_joins_on_timeout_and_early_exit() {
-    use lemonaid_agent_bridge::receipt_pdf::inspect_child;
+#[tokio::test]
+async fn parser_pipe_supervision_and_heap_recovery() {
+    use lemonaid_agent_bridge::receipt_pdf::inspect_command;
     use std::time::{Duration, Instant};
-    let child = Command::new("/bin/sleep")
-        .arg("30")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let pid = child.id();
-    let started = Instant::now();
-    assert!(inspect_child(&vec![0; 1024 * 1024], child, Duration::from_millis(50)).is_err());
-    assert!(started.elapsed() < Duration::from_secs(2));
-    // A killed and reaped child no longer exists, rather than remaining a zombie.
-    assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
-    for executable in ["/usr/bin/false", "/usr/bin/true"] {
-        let child = Command::new(executable)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        assert!(inspect_child(&vec![0; 1024 * 1024], child, Duration::from_secs(1)).is_err());
+    use tokio::process::Command;
+    let root = tempfile::tempdir().unwrap();
+    for cancel in [false, false, true] {
+        let pid_file = root.path().join("pid");
+        let mut command = Command::new("/usr/bin/python3");
+        command.arg("-c").arg("import os,sys,time; open(sys.argv[1], 'w').write(str(os.getpid())); sys.stdout.write('1\\n'); sys.stdout.flush(); time.sleep(30)").arg(&pid_file);
+        let started = Instant::now();
+        let task = tokio::spawn(async move {
+            inspect_command(&vec![0; 1024 * 1024], command, Duration::from_millis(600)).await
+        });
+        if cancel {
+            while !pid_file.exists() {
+                assert!(started.elapsed() < Duration::from_secs(2));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        } else {
+            assert!(task.await.unwrap().is_err());
+        }
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().parse().unwrap();
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(started.elapsed() < Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        std::fs::remove_file(pid_file).unwrap();
     }
-    let child = Command::new(env!("CARGO_BIN_EXE_lemonaid"))
-        .arg("--internal-receipt-pdf")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    for executable in ["/usr/bin/false", "/usr/bin/true"] {
+        assert!(
+            inspect_command(
+                &vec![0; 1024 * 1024],
+                Command::new(executable),
+                Duration::from_secs(1)
+            )
+            .await
+            .is_err()
+        );
+    }
+    parser_heap_exhaustion_is_contained().await;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lemonaid"));
+    command.arg("--internal-receipt-pdf");
+    let mut document = Document::load_mem(&pdf(2)).unwrap();
+    document.add_object(lopdf::Stream::new(
+        dictionary! {},
+        vec![b' '; 24 * 1024 * 1024],
+    ));
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).unwrap();
     assert_eq!(
-        inspect_child(&pdf(2), child, Duration::from_secs(12)).unwrap(),
+        inspect_command(&bytes, command, Duration::from_secs(12))
+            .await
+            .unwrap(),
         2
     );
 }
@@ -162,29 +194,41 @@ fn heap_exhaustion_fixture() {
         rlim_max: 0,
     };
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &no_core) }, 0);
+    if let Some(root) = std::env::var_os("RECEIPT_TEST_HEAP_OUTPUT") {
+        use std::os::fd::AsRawFd;
+        let root = std::path::PathBuf::from(root);
+        let stderr = std::fs::File::create(root.join("stderr")).unwrap();
+        assert_eq!(
+            unsafe { libc::dup2(stderr.as_raw_fd(), libc::STDERR_FILENO) },
+            libc::STDERR_FILENO
+        );
+        std::fs::write(root.join("pid"), std::process::id().to_string()).unwrap();
+    }
     ALLOCATOR.enable_budget();
     let bytes = vec![0u8; 513 * 1024 * 1024];
     std::hint::black_box(bytes);
 }
 
-#[test]
-fn parser_heap_exhaustion_is_contained_and_next_parse_succeeds() {
-    use lemonaid_agent_bridge::receipt_pdf::inspect_child;
+async fn parser_heap_exhaustion_is_contained() {
+    use lemonaid_agent_bridge::receipt_pdf::inspect_command;
     use std::time::Duration;
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "heap_exhaustion_fixture", "--ignored"])
+    let root = tempfile::tempdir().unwrap();
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "heap_exhaustion_fixture", "--ignored", "--quiet"])
         .env("RECEIPT_TEST_HEAP_CHILD", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stderr = child.stderr.take().unwrap();
-    let pid = child.id();
-    assert!(inspect_child(&vec![0; 1024 * 1024], child, Duration::from_secs(2)).is_err());
-    let mut diagnostic = String::new();
-    std::io::Read::read_to_string(&mut stderr, &mut diagnostic).unwrap();
+        .env("RECEIPT_TEST_HEAP_OUTPUT", root.path());
+    assert!(
+        inspect_command(&vec![0; 1024 * 1024], command, Duration::from_secs(2))
+            .await
+            .is_err()
+    );
+    let diagnostic = std::fs::read_to_string(root.path().join("stderr")).unwrap();
     assert!(diagnostic.contains("memory allocation"), "{diagnostic}");
-    assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
+    let pid: i32 = std::fs::read_to_string(root.path().join("pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
     assert!(inspect(&pdf(1)).status.success());
 }

@@ -9,6 +9,7 @@ use tokio::time::Instant;
 
 use super::dispatch;
 use super::download::DownloadReceiver;
+use super::forward::{Fence, Forwarder};
 use super::native_messaging;
 use super::socket::LocalSocket;
 use super::{LocalRequest, SocketReply};
@@ -26,7 +27,7 @@ const TIMEOUT_ERROR: &str = "Lemonaid Agent Bridge timed out.";
 struct ActiveRequest {
     id: String,
     reply: SocketReply,
-    deadline: Instant,
+    fence: Fence,
     task: AbortHandle,
     download: Option<DownloadReceiver>,
 }
@@ -43,25 +44,20 @@ impl RuntimeState {
         &mut self,
         incoming: LocalRequest,
         task: AbortHandle,
-        now: Instant,
+        fence: Fence,
         download: Option<DownloadReceiver>,
     ) {
         self.active = Some(ActiveRequest {
             id: incoming.request.id,
             reply: incoming.reply,
-            deadline: now
-                + if download.is_some() {
-                    Duration::from_secs(600)
-                } else {
-                    REQUEST_TIMEOUT
-                },
+            fence,
             task,
             download,
         });
     }
 
     fn deadline(&self) -> Option<Instant> {
-        self.active.as_ref().map(|active| active.deadline)
+        self.active.as_ref().map(|active| active.fence.deadline())
     }
 
     fn deadline_expired(&self, now: Instant) -> bool {
@@ -154,6 +150,7 @@ impl RuntimeState {
 
     fn finish(&mut self, response: Value) {
         if let Some(active) = self.active.take() {
+            active.fence.cancel();
             active.task.abort();
             let _ = active.reply.send(response);
         }
@@ -243,6 +240,8 @@ pub async fn run(config: BridgeConfig, socket: LocalSocket) -> Result<()> {
             }
         }
     }
+
+    crate::receipt_process::shutdown().await;
 
     let input_exited = matches!(exit, LoopExit::NativeInput(_));
     let output_exited = matches!(exit, LoopExit::NativeOutput(_));
@@ -410,12 +409,20 @@ impl HostRuntime {
         let request = incoming.request.clone();
         let id = request.id.clone();
         let config = self.config.clone();
-        let native = self.native.clone();
+        let fence = Fence::new(
+            Instant::now()
+                + if download.is_some() {
+                    Duration::from_secs(600)
+                } else {
+                    REQUEST_TIMEOUT
+                },
+        );
+        let native = Forwarder::new(self.native.clone(), fence.clone());
         let task = self.actions.spawn(async move {
             let result = dispatch::send(request, config, native).await;
             ActionOutcome { id, result }
         });
-        self.state.start(incoming, task, Instant::now(), download);
+        self.state.start(incoming, task, fence, download);
     }
 }
 
@@ -490,13 +497,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finish_fences_dispatch_before_aborting_it() {
+        let (mut state, response) = active_state();
+        let (sender, mut receiver) = mpsc::channel(1);
+        let native = Forwarder::new(sender, state.active.as_ref().unwrap().fence.clone());
+        state.finish(json!({"ok": false, "error": TIMEOUT_ERROR}));
+        response.await.unwrap();
+        assert!(native.send(json!({"type": "command"})).await.is_err());
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn deadline_tracks_the_active_request() {
         let (reply, _) = oneshot::channel();
         let mut tasks = JoinSet::new();
         let task = tasks.spawn(pending::<()>());
         let now = Instant::now();
         let mut state = RuntimeState::default();
-        state.start(test_local(reply), task, now, None);
+        state.start(
+            test_local(reply),
+            task,
+            Fence::new(now + REQUEST_TIMEOUT),
+            None,
+        );
 
         assert!(!state.deadline_expired(now + REQUEST_TIMEOUT - Duration::from_millis(1)));
         assert!(state.deadline_expired(now + REQUEST_TIMEOUT));
@@ -524,7 +547,12 @@ mod tests {
         let mut tasks = JoinSet::new();
         let task = tasks.spawn(pending::<()>());
         let mut state = RuntimeState::default();
-        state.start(test_local(reply), task, Instant::now(), None);
+        state.start(
+            test_local(reply),
+            task,
+            Fence::new(Instant::now() + REQUEST_TIMEOUT),
+            None,
+        );
         (state, response)
     }
 

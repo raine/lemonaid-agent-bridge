@@ -1,6 +1,6 @@
-use anyhow::{Context, Result, bail, ensure};
-use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use super::forward::Forwarder;
+use anyhow::{Result, bail, ensure};
+use serde_json::json;
 
 use super::statement;
 use crate::capabilities::required_capabilities;
@@ -36,11 +36,7 @@ pub fn validate(
     Ok(())
 }
 
-pub async fn send(
-    request: BridgeRequest,
-    _config: BridgeConfig,
-    native: mpsc::Sender<Value>,
-) -> Result<()> {
+pub async fn send(request: BridgeRequest, _config: BridgeConfig, native: Forwarder) -> Result<()> {
     match &request.action {
         Action::HostRestart(_) => bail!("Host restart must be handled by the runtime."),
         Action::ReceiptCreate(params) | Action::ReceiptAttach(params) => {
@@ -66,7 +62,6 @@ pub async fn send(
             "params": request.action.extension_params(),
         }))
         .await
-        .context("Chrome native output closed.")
 }
 
 #[cfg(test)]

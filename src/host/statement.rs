@@ -1,8 +1,8 @@
-use anyhow::{Context, Result};
+use super::forward::Forwarder;
+use anyhow::Result;
 use base64::Engine;
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::sync::mpsc;
 
 use crate::bookkeeping_file::{PDF_MIME_TYPE, resolve_bookkeeping_file};
 use crate::config::BridgeConfig;
@@ -14,7 +14,7 @@ pub async fn transfer(
     id: &str,
     params: &BankStatementPrepareParams,
     config: &BridgeConfig,
-    native: &mpsc::Sender<Value>,
+    native: &Forwarder,
 ) -> Result<()> {
     let statement = resolve_bookkeeping_file(
         &config.upload_roots,
@@ -36,8 +36,7 @@ pub async fn transfer(
             "sha256": sha256,
             "chunkCount": chunk_count,
         }))
-        .await
-        .context("Chrome native output closed.")?;
+        .await?;
     for (index, chunk) in statement.bytes().chunks(FILE_CHUNK_BYTES).enumerate() {
         native
             .send(json!({
@@ -46,20 +45,22 @@ pub async fn transfer(
                 "index": index,
                 "data": base64::engine::general_purpose::STANDARD.encode(chunk),
             }))
-            .await
-            .context("Chrome native output closed.")?;
+            .await?;
     }
     statement.ensure_path_identity()?;
     native
         .send(json!({"type": "statement_end", "id": id}))
-        .await
-        .context("Chrome native output closed.")?;
+        .await?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::forward::Fence;
     use std::fs;
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+    use tokio::time::Instant;
 
     use tempfile::tempdir;
 
@@ -91,6 +92,7 @@ mod tests {
         };
         let (sender, mut receiver) = mpsc::channel(1);
 
+        let sender = Forwarder::new(sender, Fence::new(Instant::now() + Duration::from_secs(5)));
         let transfer =
             tokio::spawn(
                 async move { super::transfer("request-id", &params, &config, &sender).await },

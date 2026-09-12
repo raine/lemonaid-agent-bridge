@@ -10,6 +10,13 @@ fn main() {
             1
         });
     }
+    if std::env::args().nth(1).as_deref() == Some("--internal-receipt-file") {
+        std::process::exit(if lemonaid_agent_bridge::receipt_file::worker().is_ok() {
+            0
+        } else {
+            1
+        });
+    }
     run();
 }
 

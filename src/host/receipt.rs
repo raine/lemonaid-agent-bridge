@@ -1,13 +1,13 @@
-use anyhow::{Context, Result, ensure};
+use super::forward::Forwarder;
+use anyhow::{Result, ensure};
 use base64::Engine;
 use md5::Md5;
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::sync::mpsc;
 
-use crate::bookkeeping_file::resolve_bookkeeping_file;
 use crate::config::BridgeConfig;
 use crate::protocol::ReceiptSaveParams;
+use crate::receipt_file::ReceiptFile;
 
 use super::statement::FILE_CHUNK_BYTES;
 
@@ -16,125 +16,245 @@ pub async fn send(
     action: &str,
     params: &ReceiptSaveParams,
     config: &BridgeConfig,
-    native: &mpsc::Sender<Value>,
+    native: &Forwarder,
 ) -> Result<()> {
     params.validate(action == "receipts.attach")?;
-    let file = resolve_bookkeeping_file(
+    let file = ReceiptFile::prepare(
         &config.upload_roots,
         config.max_file_bytes.min(25 * 1024 * 1024),
         &params.file_path,
-    )?;
-    ensure!(
-        file.bytes().starts_with(b"%PDF-"),
-        "File has no PDF header."
-    );
-    let pages = crate::receipt_pdf::inspect(file.bytes())?;
-    let sha256 = hex::encode(Sha256::digest(file.bytes()));
-    let md5 = base64::engine::general_purpose::STANDARD.encode(Md5::digest(file.bytes()));
-    let mut intent = serde_json::to_value(params)?;
-    intent.as_object_mut().unwrap().remove("filePath");
-    intent["file"] = json!({
-        "fileName": file.file_name, "size": file.size, "sha256": sha256, "md5": md5, "pages": pages,
-    });
-    file.ensure_path_identity()?;
-    if !params.confirmed {
-        native
-            .send(json!({"type":"command", "id":id, "action":action, "params":intent}))
-            .await
-            .context("Chrome native output closed.")?;
-        return Ok(());
-    }
-    native
-        .send(json!({
+    )
+    .await?;
+    send_prepared(id, action, params, file, native).await
+}
+
+async fn send_prepared(
+    id: &str,
+    action: &str,
+    params: &ReceiptSaveParams,
+    mut file: ReceiptFile,
+    native: &Forwarder,
+) -> Result<()> {
+    let result = async {
+        ensure!(file.bytes.starts_with(b"%PDF-"), "File has no PDF header.");
+        let pages = crate::receipt_pdf::inspect(&file.bytes).await?;
+        let sha256 = hex::encode(Sha256::digest(&file.bytes));
+        let md5 = base64::engine::general_purpose::STANDARD.encode(Md5::digest(&file.bytes));
+        let mut intent = serde_json::to_value(params)?;
+        intent.as_object_mut().unwrap().remove("filePath");
+        intent["file"] = json!({
+            "fileName": file.file_name, "size": file.size, "sha256": sha256, "md5": md5, "pages": pages,
+        });
+        file.ensure_path_identity().await?;
+        if !params.confirmed {
+            return Ok::<_, anyhow::Error>(json!({"type":"command", "id":id, "action":action, "params":intent}));
+        }
+        native.send(json!({
             "type":"receipt_start", "id":id, "action":action, "params":intent,
             "fileName":file.file_name, "mimeType":"application/pdf", "size":file.size,
-            "sha256":sha256, "chunkCount":file.bytes().len().div_ceil(FILE_CHUNK_BYTES),
-        }))
-        .await
-        .context("Chrome native output closed.")?;
-    for (index, chunk) in file.bytes().chunks(FILE_CHUNK_BYTES).enumerate() {
-        native
-            .send(json!({"type":"receipt_chunk", "id":id, "index":index,
-            "data":base64::engine::general_purpose::STANDARD.encode(chunk)}))
-            .await
-            .context("Chrome native output closed.")?;
-    }
-    file.ensure_path_identity()?;
-    native
-        .send(json!({"type":"receipt_end", "id":id}))
-        .await
-        .context("Chrome native output closed.")?;
-    Ok(())
+            "sha256":sha256, "chunkCount":file.bytes.len().div_ceil(FILE_CHUNK_BYTES),
+        })).await?;
+        for (index, chunk) in file.bytes.chunks(FILE_CHUNK_BYTES).enumerate() {
+            native.send(json!({"type":"receipt_chunk", "id":id, "index":index,
+                "data":base64::engine::general_purpose::STANDARD.encode(chunk)})).await?;
+        }
+        file.ensure_path_identity().await?;
+        Ok(json!({"type":"receipt_end", "id":id}))
+    }.await;
+    let closed = file.close().await;
+    let message = result?;
+    closed?;
+    native.send(message).await
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::forward::Fence;
     use super::*;
-    use std::fs;
-    use tempfile::tempdir;
+    use std::path::Path;
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+    use tokio::time::Instant;
 
-    #[tokio::test]
-    async fn preview_transfers_no_bytes_and_same_inode_rewrites_change_authorized_hash() {
-        let temporary = tempdir().unwrap();
-        let path = temporary.path().join("receipt.pdf");
-        let first = crate::receipt_pdf::tests::fixture(1);
-        fs::write(&path, &first).unwrap();
-        let config = BridgeConfig {
-            business_id: "1234567-8".into(),
-            extension_build_id: "b".repeat(64),
-            capabilities: vec!["receipts.read".into(), "receipts.write".into()],
-            upload_roots: vec![temporary.path().to_path_buf()],
-            export_roots: vec![],
-            extension_directory: None,
-            max_file_bytes: 25 * 1024 * 1024,
-            max_download_bytes: 1024,
-            hmac_secret: "a".repeat(64),
-        };
-        let mut params = ReceiptSaveParams {
-            file_path: path.clone(),
+    // A synthetic filesystem gate stands in for an OS call that can return late.
+    const WORKER: &str = r#"
+import sys, os, struct, json, time
+root, block, data = sys.argv[1:]
+block = int(block)
+open(root + '/pid', 'w').write(str(os.getpid()))
+def gate(n):
+    if block == n:
+        open(root + '/blocked', 'w').close()
+        while not os.path.exists(root + '/release'): time.sleep(.005)
+def reply(value):
+    b = json.dumps(value).encode()
+    sys.stdout.buffer.write(struct.pack('<I', len(b)) + b)
+    sys.stdout.buffer.flush()
+n = struct.unpack('<I', sys.stdin.buffer.read(4))[0]
+sys.stdin.buffer.read(n)
+gate(0)
+data = bytes.fromhex(data)
+reply({'Ok': {'file_name': 'receipt.pdf', 'size': len(data)}})
+sys.stdout.buffer.write(data)
+sys.stdout.buffer.flush()
+for n in (1, 2):
+    if sys.stdin.buffer.read(1) != b'C': sys.exit(1)
+    gate(n)
+    reply({'Ok': None})
+sys.stdin.buffer.read()
+"#;
+
+    fn command(root: &Path, block: usize) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new("/usr/bin/python3");
+        command
+            .arg("-c")
+            .arg(WORKER)
+            .arg(root)
+            .arg(block.to_string())
+            .arg(hex::encode(crate::receipt_pdf::tests::fixture(1)));
+        command
+    }
+
+    async fn blocked(root: &Path) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !root.join("blocked").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn reaped(root: &Path) {
+        crate::receipt_process::shutdown().await;
+        let pid: i32 = std::fs::read_to_string(root.join("pid"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            -1,
+            "worker must be killed and reaped"
+        );
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    fn params() -> ReceiptSaveParams {
+        ReceiptSaveParams {
+            file_path: "/synthetic/receipt.pdf".into(),
             date: Some("2026-09-12".into()),
             amount: Some("1.23".into()),
             payment_source: Some("company".into()),
             note: None,
             record_id: None,
-            confirmed: false,
-            authorization: None,
+            confirmed: true,
+            authorization: Some(uuid::Uuid::new_v4().to_string()),
             allow_duplicate: false,
             allow_existing_attachments: false,
-        };
-        let (sender, mut receiver) = mpsc::channel(4);
-        send("preview", "receipts.create", &params, &config, &sender)
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_preparation_and_identity_checks_are_contained_and_cannot_forward_late() {
+        // Repeated timeouts must free both the process slot and request task.
+        for stage in [0, 0, 0, 1, 2] {
+            let root = tempfile::tempdir().unwrap();
+            let params = params();
+            let (sender, mut receiver) = mpsc::channel(8);
+            let native =
+                Forwarder::new(sender, Fence::new(Instant::now() + Duration::from_secs(5)));
+            let cmd = command(root.path(), stage);
+            let task = tokio::spawn(async move {
+                let file = ReceiptFile::prepare_command(
+                    &[],
+                    1024 * 1024,
+                    &params.file_path,
+                    cmd,
+                    Duration::from_millis(600),
+                )
+                .await?;
+                send_prepared("timeout", "receipts.create", &params, file, &native).await
+            });
+            blocked(root.path()).await;
+            assert!(task.await.unwrap().is_err());
+            reaped(root.path()).await;
+            let mut types = Vec::new();
+            while let Ok(message) = receiver.try_recv() {
+                types.push(message["type"].as_str().unwrap().to_owned());
+            }
+            assert_eq!(
+                types,
+                if stage == 2 {
+                    vec!["receipt_start", "receipt_chunk"]
+                } else {
+                    vec![]
+                }
+            );
+        }
+        // Both host abortion and a late cooperative completion are fenced. The
+        // latter deliberately omits abort to reproduce a syscall returning late.
+        for abort in [false, true] {
+            for (stage, confirmed) in [(0, false), (1, false), (0, true), (1, true), (2, true)] {
+                let root = tempfile::tempdir().unwrap();
+                let mut params = params();
+                params.confirmed = confirmed;
+                let (sender, mut receiver) = mpsc::channel(8);
+                let fence = Fence::new(Instant::now() + Duration::from_secs(5));
+                let native = Forwarder::new(sender, fence.clone());
+                let cmd = command(root.path(), stage);
+                let task = tokio::spawn(async move {
+                    let file = ReceiptFile::prepare_command(
+                        &[],
+                        1024 * 1024,
+                        &params.file_path,
+                        cmd,
+                        Duration::from_secs(4),
+                    )
+                    .await?;
+                    send_prepared("cancelled", "receipts.create", &params, file, &native).await
+                });
+                blocked(root.path()).await;
+                while receiver.try_recv().is_ok() {}
+                fence.cancel();
+                if abort {
+                    task.abort();
+                }
+                std::fs::write(root.path().join("release"), b"").unwrap();
+                match task.await {
+                    Ok(result) => assert!(result.is_err()),
+                    Err(error) => assert!(abort && error.is_cancelled()),
+                }
+                reaped(root.path()).await;
+                assert!(receiver.try_recv().is_err());
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let mut params = params();
+        params.confirmed = false;
+        let (sender, mut receiver) = mpsc::channel(8);
+        let native = Forwarder::new(sender, Fence::new(Instant::now() + Duration::from_secs(5)));
+        let file = ReceiptFile::prepare_command(
+            &[],
+            1024 * 1024,
+            &params.file_path,
+            command(root.path(), 9),
+            Duration::from_secs(4),
+        )
+        .await
+        .unwrap();
+        send_prepared("later", "receipts.create", &params, file, &native)
             .await
             .unwrap();
-        let preview = receiver.recv().await.unwrap();
-        assert_eq!(preview["type"], "command");
-        assert!(preview["params"].get("filePath").is_none());
+        assert_eq!(receiver.recv().await.unwrap()["type"], "command");
         assert!(receiver.try_recv().is_err());
-        let mut second = first.clone();
-        second.extend_from_slice(b"\n% synthetic same-inode rewrite\n");
-        fs::write(&path, &second).unwrap();
-        params.confirmed = true;
-        params.authorization = Some(uuid::Uuid::new_v4().to_string());
-        send("transfer", "receipts.create", &params, &config, &sender)
-            .await
-            .unwrap();
-        let start = receiver.recv().await.unwrap();
-        assert_eq!(start["type"], "receipt_start");
-        assert_ne!(preview["params"]["file"]["sha256"], start["sha256"]);
-        assert_eq!(start["sha256"], start["params"]["file"]["sha256"]);
-        let chunk = receiver.recv().await.unwrap();
-        assert_eq!(
-            base64::engine::general_purpose::STANDARD
-                .decode(chunk["data"].as_str().unwrap())
-                .unwrap(),
-            second
-        );
-        assert_eq!(receiver.recv().await.unwrap()["type"], "receipt_end");
-        fs::write(&path, b"not a pdf").unwrap();
-        assert!(
-            send("bad", "receipts.create", &params, &config, &sender)
-                .await
-                .is_err()
-        );
+        reaped(root.path()).await;
     }
 }

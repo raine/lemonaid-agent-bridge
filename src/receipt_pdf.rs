@@ -4,89 +4,80 @@ pub use crate::receipt_allocator::ReceiptAllocator;
 use anyhow::{Context, Result, bail, ensure};
 use lopdf::{Document, Object, ObjectId};
 use std::collections::HashSet;
-use std::io::{Read, Write};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::io::Read;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::receipt_process::{self, Process};
 
 const MAX_BYTES: usize = 25 * 1024 * 1024;
 
 /// Parse untrusted PDFs in a resource-limited process, without filesystem access to the PDF.
-pub fn inspect(bytes: &[u8]) -> Result<usize> {
+pub async fn inspect(bytes: &[u8]) -> Result<usize> {
     if cfg!(test) {
         return parse(bytes);
     }
-    let child = Command::new(std::env::current_exe()?)
-        .arg("--internal-receipt-pdf")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    inspect_child(bytes, child, Duration::from_secs(12))
+    inspect_command(
+        bytes,
+        receipt_process::command("--internal-receipt-pdf")?,
+        Duration::from_secs(12),
+    )
+    .await
 }
 
-/// Run the parser pipe lifecycle. The caller must supply piped stdin/stdout.
+/// Run the byte-only parser with bounded, concurrently drained pipes.
 #[doc(hidden)]
-pub fn inspect_child(bytes: &[u8], child: Child, timeout: Duration) -> Result<usize> {
-    struct Guard {
-        child: Child,
-        writer: Option<std::thread::JoinHandle<std::io::Result<()>>>,
-    }
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            if let Some(writer) = self.writer.take() {
-                let _ = writer.join();
-            }
-        }
-    }
-    let mut guard = Guard {
-        child,
-        writer: None,
-    };
-    let mut input = guard
-        .child
+pub async fn inspect_command(
+    bytes: &[u8],
+    command: tokio::process::Command,
+    timeout: Duration,
+) -> Result<usize> {
+    ensure!(bytes.len() <= MAX_BYTES, "Invalid PDF input.");
+    let mut process = Process::spawn(command, &receipt_process::PDF_SLOT, timeout)?;
+    let mut stdin = process
         .stdin
         .take()
         .context("PDF parser stdin unavailable.")?;
-    let bytes = bytes.to_vec();
-    guard.writer = Some(std::thread::spawn(move || input.write_all(&bytes)));
-    let start = Instant::now();
-    loop {
-        if let Some(status) = guard.child.try_wait()? {
-            let transferred = guard
-                .writer
-                .take()
-                .unwrap()
-                .join()
-                .map_err(|_| anyhow::anyhow!("PDF input writer failed."))?;
+    let result = tokio::time::timeout_at(process.deadline, async {
+        let input = async move { stdin.write_all(bytes).await };
+        let output = async {
+            let mut output = Vec::new();
+            (&mut process.stdout)
+                .take(33)
+                .read_to_end(&mut output)
+                .await?;
+            ensure!(output.len() <= 32, "Invalid PDF parser result.");
+            Ok::<_, anyhow::Error>(output)
+        };
+        let (_, output) = tokio::try_join!(
+            async { input.await.context("PDF input transfer did not complete.") },
+            output
+        )?;
+        let pages: usize = std::str::from_utf8(&output)?
+            .trim()
+            .parse()
+            .context("Invalid PDF parser result.")?;
+        ensure!(
+            (1..=100).contains(&pages),
+            "PDF must contain 1 to 100 pages."
+        );
+        Ok::<_, anyhow::Error>(pages)
+    })
+    .await
+    .context("PDF parser exceeded its time limit; nothing uploaded.")
+    .and_then(|result| result);
+    match result {
+        Ok(pages) => {
             ensure!(
-                status.success(),
+                process.wait().await?.success(),
                 "PDF is malformed, encrypted, unsupported, or exceeds parser resource limits."
             );
-            transferred.context("PDF input transfer did not complete.")?;
-            let mut output = String::new();
-            guard
-                .child
-                .stdout
-                .take()
-                .context("PDF parser stdout unavailable.")?
-                .take(32)
-                .read_to_string(&mut output)?;
-            let pages: usize = output
-                .trim()
-                .parse()
-                .context("Invalid PDF parser result.")?;
-            ensure!(
-                (1..=100).contains(&pages),
-                "PDF must contain 1 to 100 pages."
-            );
-            return Ok(pages);
+            Ok(pages)
         }
-        if start.elapsed() > timeout {
-            bail!("PDF parser exceeded its time limit; nothing uploaded.");
+        Err(error) => {
+            let _ = process.stop().await;
+            Err(error)
         }
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 

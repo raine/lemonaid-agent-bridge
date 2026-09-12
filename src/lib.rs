@@ -11,7 +11,10 @@ mod host;
 mod install;
 mod protocol;
 mod receipt_allocator;
+#[doc(hidden)]
+pub mod receipt_file;
 pub mod receipt_pdf;
+mod receipt_process;
 
 mod skill;
 mod sync;
