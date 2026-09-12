@@ -88,6 +88,7 @@ function harness(attachment = false) {
     historyIntegerMismatch: false,
     changeAfterUpload: false,
     failJournal: false,
+    failRemove: false,
     holdUpload: false,
     release: (() => {}) as () => void,
   };
@@ -105,6 +106,8 @@ function harness(attachment = false) {
           Object.assign(storage, structuredClone(data));
         },
         remove: async (key: string) => {
+          if (controls.failRemove)
+            throw new Error("SECRET cleanup token=session");
           delete storage[key];
         },
       },
@@ -437,4 +440,71 @@ test("adjacent int64 difference in nested history refuses saved claim", async ()
   expect(result.saved).toBeNull();
   expect(result.receiptCommitted).toBe(true);
   expect(h.storage.receiptSaveOperation).toBeDefined();
+});
+
+test.each([
+  "original",
+  "folder",
+  "receipt",
+  "history",
+  "sha256",
+  "binding-file",
+  "binding-amount",
+  "phase",
+  "outcome",
+  "page-association",
+])(
+  "reconciliation refuses changed journal %s without clearing fence",
+  async (change) => {
+    const h = harness();
+    const confirmed = await h.confirm();
+    h.controls.loseCommit = true;
+    await h.run(confirmed, h.bytes);
+    const journal = h.storage.receiptSaveOperation as {
+      ids: Record<string, string>;
+      sha256: string;
+      binding: string;
+      phase: string;
+      receiptCommitted: boolean | null;
+      plan: { expected: WireDocument };
+    };
+    if (["original", "folder", "receipt", "history"].includes(change))
+      journal.ids[change] = "different-valid-id";
+    else if (change === "sha256") journal.sha256 = "b".repeat(64);
+    else if (change.startsWith("binding-")) {
+      const binding = JSON.parse(journal.binding) as {
+        intent: { amount: string; file: { sha256: string } };
+      };
+      if (change === "binding-file")
+        binding.intent.file.sha256 = "b".repeat(64);
+      else binding.intent.amount = "9.99";
+      const { canonical } = await import("./receipt-policy.js");
+      journal.binding = canonical(binding);
+    } else if (change === "phase") journal.phase = "uploaded";
+    else if (change === "outcome") journal.receiptCommitted = true;
+    else journal.plan.expected.fields.kuvat = { mapValue: { fields: {} } };
+    const callCount = h.calls.length;
+    h.restart();
+    await expect(h.run()).rejects.toThrow("journal is malformed");
+    expect(h.storage.receiptSaveOperation).toBeDefined();
+    expect(h.calls).toHaveLength(callCount);
+  },
+);
+
+test("journal cleanup errors after verification are sanitized and retain fence", async () => {
+  const h = harness();
+  const confirmed = await h.confirm();
+  h.controls.failRemove = true;
+  const result = await h.run(confirmed, h.bytes);
+  expect(result.saved).toBeNull();
+  expect(result.receiptCommitted).toBe(true);
+  expect(JSON.stringify(result)).not.toContain("SECRET");
+  expect(h.storage.receiptSaveOperation).toBeDefined();
+  h.restart();
+  const retry = await h.run();
+  expect(retry.saved).toBeNull();
+  expect(JSON.stringify(retry)).not.toContain("SECRET");
+  expect(h.calls.filter((call) => call.url.endsWith(":commit"))).toHaveLength(
+    1,
+  );
 });

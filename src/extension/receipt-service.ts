@@ -6,6 +6,7 @@ import {
   assessReceipt,
   canonical,
   intentBinding,
+  minorUnits,
   ReceiptAuthorizations,
   receiptSideEffects,
   validateReceiptIntent,
@@ -13,6 +14,8 @@ import {
 } from "./receipt-policy.js";
 import {
   buildReceiptCommit,
+  encodeFields,
+  validateAttachmentInventory,
   type ReceiptIds,
   type WireDocument,
   type WireValue,
@@ -92,6 +95,129 @@ function validateJournal(value: unknown): Journal {
     !plan.expected.fields.kuvat?.mapValue
   )
     return fail();
+  try {
+    const binding = JSON.parse(journal.binding) as {
+      intent: Record<string, unknown>;
+      ids: ReceiptIds;
+      company: ReceiptSnapshot["company"];
+    };
+    const details = binding.intent;
+    if (
+      !details ||
+      canonical(binding.ids) !== canonical(journal.ids) ||
+      canonical(binding.company) !== canonical(journal.company)
+    )
+      return fail();
+    const intent = validateReceiptIntent(
+      { ...details, confirmed: false, authorization: null },
+      details.recordId !== null,
+    );
+    if (
+      canonical({
+        intent: JSON.parse(intentBinding(intent)),
+        ids: journal.ids,
+        company: journal.company,
+      }) !== journal.binding ||
+      intent.file.sha256 !== journal.sha256 ||
+      (intent.recordId !== null && intent.recordId !== journal.ids.receipt) ||
+      (intent.recordId === null) !== (plan.mapping !== null)
+    )
+      return fail();
+    const outcomes: Record<string, [boolean | null, boolean | null]> = {
+      "upload-started": [null, false],
+      uploaded: [true, false],
+      "commit-started": [true, null],
+      "commit-acknowledged": [true, true],
+      "commit-rejected": [true, false],
+    };
+    if (
+      canonical(outcomes[journal.phase]) !==
+      canonical([journal.originalUploaded, journal.receiptCommitted])
+    )
+      return fail();
+    const inventory = validateAttachmentInventory(
+      plan.expected.fields,
+      journal.ids.folder,
+    );
+    validateAttachmentInventory(plan.history.fields, journal.ids.folder);
+    const expectedOriginal = encodeFields({
+      original: {
+        avain: journal.ids.original,
+        kuvakansio: journal.ids.folder,
+        nimi: intent.file.fileName,
+        fileEnding: "pdf",
+        kasitelty: false,
+      },
+    }).original!;
+    if (
+      !inventory.originals[journal.ids.original] ||
+      !sameValue(
+        expectedOriginal,
+        inventory.originals[journal.ids.original]!,
+      ) ||
+      plan.expected.fields.kayttajaUid?.stringValue !== journal.company.userId
+    )
+      return fail();
+    const ordered = inventory.active.sort(
+      (a, b) => a.original.localeCompare(b.original) || a.order - b.order,
+    );
+    if (ordered.some((page, index) => page.order !== index + 1)) return fail();
+    const newPages = Object.entries(inventory.pages).filter(([, value]) => {
+      const fields = (value.mapValue as { fields: Record<string, WireValue> })
+        .fields;
+      return fields.alkuperaisenAvain?.stringValue === journal.ids.original;
+    });
+    if (
+      newPages.length !== intent.file.pages ||
+      newPages.some(
+        ([key]) =>
+          !Array.from(
+            { length: intent.file.pages },
+            (_, index) => `${journal.ids.original}_${index + 1}`,
+          ).includes(key),
+      )
+    )
+      return fail();
+    for (const [, page] of newPages) {
+      const fields = (page.mapValue as { fields: Record<string, WireValue> })
+        .fields;
+      if (
+        fields.poistettu?.booleanValue !== false ||
+        fields.type?.stringValue !== "jpg"
+      )
+        return fail();
+    }
+    const historyFields = { ...plan.expected.fields };
+    delete historyFields.haku;
+    if (!sameFields(historyFields, plan.history.fields)) return fail();
+    if (!intent.recordId) {
+      const [year, month, day] = intent.date!.split("-").map(Number);
+      const requested = encodeFields({
+        localPvm: { year, month, day },
+        p: Number(intent.date!.slice(2).replaceAll("-", "")),
+        sum: minorUnits(intent.amount) / 100,
+        summa: minorUnits(intent.amount) / 100,
+        maksutapa: intent.paymentSource === "company" ? 1 : 2,
+        selite: intent.note || null,
+        type: "tosite",
+        poistettu: false,
+      });
+      if (
+        Object.entries(requested).some(
+          ([key, value]) =>
+            !plan.expected.fields[key] ||
+            !sameValue(value, plan.expected.fields[key]!),
+        ) ||
+        !sameFields(
+          encodeFields({ firestoreKey: journal.ids.receipt }),
+          plan.mapping!.fields,
+        )
+      )
+        return fail();
+    }
+  } catch {
+    return fail();
+  }
   return journal;
 }
 
@@ -259,6 +385,15 @@ export class ReceiptService {
         );
       }
     };
+    const removeJournal = async (): Promise<void> => {
+      try {
+        await chrome.storage.local.remove(journalKey);
+      } catch {
+        throw new Error(
+          "Receipt journal cleanup failed; save verification cannot be reported complete.",
+        );
+      }
+    };
     const attachment = action === "receipts.attach";
     const check = (): void => {
       if (
@@ -333,7 +468,7 @@ export class ReceiptService {
           try {
             await this.verify(transport, previous.plan);
             check();
-            await chrome.storage.local.remove(journalKey);
+            await removeJournal();
             return this.result(
               previous,
               true,
@@ -410,7 +545,11 @@ export class ReceiptService {
         ids,
         company: snapshot.company,
         sha256: intent.file.sha256,
-        binding: intentBinding(intent),
+        binding: canonical({
+          intent: JSON.parse(intentBinding(intent)),
+          ids,
+          company: snapshot.company,
+        }),
         phase: "upload-started",
         plan,
         originalUploaded: null,
@@ -456,7 +595,7 @@ export class ReceiptService {
       await persist();
       await this.verify(transport, plan);
       check();
-      await chrome.storage.local.remove(journalKey);
+      await removeJournal();
       return this.result(
         journal,
         true,
