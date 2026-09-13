@@ -1,5 +1,8 @@
 import type { LemonaidApi } from "./lemonaid-api.js";
-import { assertReceiptAuthClaims } from "./lemonaid-api.js";
+import {
+  assessBankStatementSnapshot,
+  assertReceiptAuthClaims,
+} from "./lemonaid-api.js";
 import type { BridgeSession } from "./session.js";
 import type { TabRegistry } from "./tab-registry.js";
 import {
@@ -108,9 +111,11 @@ function validateJournal(value: unknown): Journal {
       canonical(binding.company) !== canonical(journal.company)
     )
       return fail();
+    const bankStatement = typeof details.statementMonth === "string";
     const intent = validateReceiptIntent(
       { ...details, confirmed: false, authorization: null },
       details.recordId !== null,
+      bankStatement,
     );
     if (
       canonical({
@@ -468,7 +473,8 @@ export class ReceiptService {
         );
       }
     };
-    const attachment = action === "receipts.attach";
+    const bankStatement = action.startsWith("bank-statements.append");
+    const attachment = action === "receipts.attach" || bankStatement;
     const check = (): void => {
       if (
         signal.aborted ||
@@ -477,16 +483,27 @@ export class ReceiptService {
         config !== this.session.optionalConfig
       )
         throw new Error("Receipt operation lifetime ended.");
-      this.session.requireCapabilities(
-        "receipts.read",
-        attachment ? "receipts.attachments.write" : "receipts.write",
-      );
+      if (bankStatement) {
+        this.session.requireCapabilities("bank-statements.write");
+      } else {
+        this.session.requireCapabilities(
+          "receipts.read",
+          attachment ? "receipts.attachments.write" : "receipts.write",
+        );
+      }
     };
     try {
-      if (!["receipts.create", "receipts.attach"].includes(action))
+      if (
+        ![
+          "receipts.create",
+          "receipts.attach",
+          "bank-statements.append.preview",
+          "bank-statements.append",
+        ].includes(action)
+      )
         throw new Error("Unsupported receipt action.");
       check();
-      const intent = validateReceiptIntent(params, attachment);
+      const intent = validateReceiptIntent(params, attachment, bankStatement);
       const tabId = this.tabs.receiptTab();
       const pin = (
         await chrome.scripting.executeScript({
@@ -510,6 +527,7 @@ export class ReceiptService {
             auth,
             intent,
           )) as unknown as ReceiptSnapshot;
+          if (bankStatement) assessBankStatementSnapshot(params, snapshot);
         } catch {
           throw new Error(
             "Pinned receipt company, target or complete duplicate inventory could not be verified. Overrides cannot bypass this refusal.",
@@ -559,14 +577,14 @@ export class ReceiptService {
           "Unresolved previous operation blocks new uploads. Inspect the exact IDs manually; do not repeat the write.",
         );
       }
-      const assessment = assessReceipt(intent, snapshot);
+      const assessment = assessReceipt(intent, snapshot, bankStatement);
       // Build before authorization to reject unsupported data without storage effects.
       const ids = this.ids(intent.recordId, snapshot);
       const plan = buildReceiptCommit(intent, snapshot, ids);
       if (!intent.confirmed)
         return {
           dryRun: true,
-          saved: false,
+          ...(bankStatement ? {} : { saved: false }),
           originalUploaded: false,
           file: intent.file,
           company: snapshot.company,
@@ -584,13 +602,38 @@ export class ReceiptService {
           duplicateSearchComplete: attachment ? null : true,
           duplicates: assessment.duplicates,
           blockers: assessment.blockers,
-          authorization: assessment.blockers.length
+          authorization: bankStatement
             ? null
-            : this.authorizations.issue(intent, snapshot, tabId),
+            : assessment.blockers.length
+              ? null
+              : this.authorizations.issue(intent, snapshot, tabId),
+          statementMonth: bankStatement ? intent.statementMonth : undefined,
+          activeAttachmentCount: bankStatement
+            ? new Set(
+                ((snapshot.record?.fields.kuvat || {}) as Record<
+                  string,
+                  { alkuperaisenAvain?: string; poistettu?: boolean }
+                >)
+                  ? Object.values(
+                      snapshot.record!.fields.kuvat as Record<
+                        string,
+                        {
+                          alkuperaisenAvain?: string;
+                          poistettu?: boolean;
+                        }
+                      >,
+                    )
+                      .filter((page) => page.poistettu === false)
+                      .map((page) => page.alkuperaisenAvain)
+                  : [],
+              ).size
+            : undefined,
           sideEffects: receiptSideEffects,
-          next: "Review the local PDF and exact details, then repeat unchanged with --yes --authorization TOKEN to upload AND save.",
+          next: bankStatement
+            ? "Review the exact target and PDF, then repeat unchanged with --yes to upload and save."
+            : "Review the local PDF and exact details, then repeat unchanged with --yes --authorization TOKEN to upload AND save.",
         };
-      this.authorizations.consume(intent, snapshot, tabId);
+      if (!bankStatement) this.authorizations.consume(intent, snapshot, tabId);
       if (assessment.blockers.length)
         throw new Error(assessment.blockers.join(" "));
       if (!bytes || bytes.length !== intent.file.size)

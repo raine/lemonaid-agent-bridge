@@ -122,9 +122,9 @@ file. Compare the existing archive record and checksum first.
 ## Purchase receipt and PDF attachment workflows
 
 These commands upload AND save after explicit authorization. They do not use
-DOM forms or require a separate manual Save. Bank statement behavior is separate.
-Require `receipts.read` plus `receipts.write` for creation, or
-`receipts.attachments.write` for additive attachments. Use only approved PDF
+DOM forms or require a separate manual Save. Bank statement commands use the
+separate workflow below. Require `receipts.read` plus `receipts.write` for
+creation, or `receipts.attachments.write` for additive attachments. Use only approved PDF
 folders (`--statement-folder` and `--upload-root` remain compatible). Keep one
 signed-in Lemonaid tab connected for scoped authentication, not form control.
 
@@ -194,10 +194,13 @@ repeat a write blindly. No live request-based acceptance verification is claimed
 
 ## Bank statement workflow
 
-`bank-statements.write` permits one confirmation-gated preparation of a local
-PDF in Lemonaid's bank-statement form. It does not authorize clicking Save.
+`bank-statements.write` permits two confirmation-gated operations. `prepare`
+fills Lemonaid's bank-statement form and leaves Save to the user. `append`
+uploads and saves a PDF attachment to an existing statement.
 
-Always use this sequence:
+### Prepare a new statement
+
+Use this sequence:
 
 1. Identify the exact PDF and accounting month from the user's request.
 2. Run the dry run without `--yes`:
@@ -221,8 +224,37 @@ company scope, and duplicate filename state. It returns `saved: false`. Never
 claim that Lemonaid contains the statement until Save and the post-save list
 verification have both succeeded.
 
-Do not retry an ambiguous write. Inspect the visible form and the target month's
-bank-statement list first.
+### Append to an existing statement
+
+Start with a preview:
+
+```sh
+lemonaid bank-statements append \
+  --id RECORD_ID \
+  --file /absolute/path/to/additional-statement.pdf \
+  --month 2026-07
+```
+
+The preview reports the canonical PDF path, filename, size, SHA-256 checksum,
+target ID, statement month, and active attachment count. Confirm that these values match
+the request before repeating the same command with `--yes`. The preview does not
+upload or save the PDF.
+
+The command rejects a statement that is deleted, locked, malformed, not a
+supported bank statement, from another month, or already has an attachment with
+the same filename.
+Existing attachment metadata has no checksums, so a successful preview does not
+prove that the same PDF is absent under another filename.
+
+The confirmed command rechecks the PDF and statement, then uploads and saves the
+PDF while preserving existing attachments and accounting fields. Report success
+only when the result contains `saved: true`.
+
+For a partial or uncertain result, use `originalUploaded` and
+`receiptCommitted` to report which stages are known. Do not retry. Keep the
+operation, original, and history IDs and inspect the statement in Lemonaid. The
+bridge blocks further uploads while the outcome is unresolved, and an uploaded
+PDF may remain when saving fails.
 
 ## Installation workflow
 

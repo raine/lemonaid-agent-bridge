@@ -11,6 +11,7 @@ export interface ReceiptIntent {
   paymentSource: string | null;
   note: string | null;
   recordId: string | null;
+  statementMonth?: string;
   confirmed: boolean;
   authorization: string | null;
   allowDuplicate: boolean;
@@ -41,7 +42,7 @@ export interface ReceiptSnapshot {
   records?: ReceiptRecord[];
 }
 export const receiptSideEffects =
-  "Authorization permits PDF storage upload, receipt/history/mapping writes and a processing job. Uploaded originals can remain if save fails. No automatic upload/write retry or deletion is performed. Backend processing is not verified. Duplicate checking is not globally serializable.";
+  "Authorization permits PDF storage upload, record/history/mapping writes and a processing job. Uploaded originals can remain if save fails. No automatic upload/write retry or deletion is performed. Backend processing is not verified. Duplicate checking is not globally serializable.";
 
 export function minorUnits(value: unknown): number {
   if (typeof value !== "string" || !/^\d{1,6}(?:[.,]\d{1,2})?$/.test(value))
@@ -66,6 +67,7 @@ export function calendarDate(value: unknown): string {
 export function validateReceiptIntent(
   value: Record<string, unknown>,
   attachment: boolean,
+  bankStatement = false,
 ): ReceiptIntent {
   const intent = value as unknown as ReceiptIntent;
   const file = intent.file;
@@ -88,7 +90,9 @@ export function validateReceiptIntent(
     typeof intent.confirmed !== "boolean" ||
     typeof intent.allowDuplicate !== "boolean" ||
     typeof intent.allowExistingAttachments !== "boolean" ||
-    intent.confirmed !== (typeof intent.authorization === "string")
+    (!bankStatement &&
+      intent.confirmed !== (typeof intent.authorization === "string")) ||
+    (bankStatement && intent.authorization !== null)
   )
     throw new Error("Explicit preview authorization is required.");
   if (attachment) {
@@ -99,7 +103,10 @@ export function validateReceiptIntent(
       intent.amount !== null ||
       intent.paymentSource !== null ||
       intent.note !== null ||
-      intent.allowDuplicate
+      intent.allowDuplicate ||
+      (bankStatement
+        ? !/^\d{4}-(0[1-9]|1[0-2])$/.test(intent.statementMonth || "")
+        : intent.statementMonth !== undefined)
     )
       throw new Error(
         "Attachment preparation cannot edit notes or accounting details.",
@@ -152,6 +159,7 @@ export function intentBinding(intent: ReceiptIntent): string {
 export function assessReceipt(
   intent: ReceiptIntent,
   snapshot: ReceiptSnapshot,
+  bankStatement = false,
 ): { blockers: string[]; duplicates: ReceiptRecord[] } {
   const blockers: string[] = [];
   const duplicates: ReceiptRecord[] = [];
@@ -159,7 +167,10 @@ export function assessReceipt(
     const record = snapshot.record;
     if (!record || record.id !== intent.recordId)
       throw new Error("Exact attachment target is missing.");
-    if (snapshot.category !== "purchase" || record.fields.type !== "tosite")
+    if (
+      snapshot.category !== (bankStatement ? "bank" : "purchase") ||
+      record.fields.type !== "tosite"
+    )
       throw new Error(
         "Only plain purchase receipts support additive save. Invoice, payment and other categories are unsupported.",
       );

@@ -52,6 +52,16 @@ pub async fn send(request: BridgeRequest, _config: BridgeConfig, native: Forward
         Action::BankStatementPrepare(params) => {
             return statement::transfer(&request.id, params, &_config, &native).await;
         }
+        Action::BankStatementAppendPreview(params) | Action::BankStatementAppend(params) => {
+            return super::receipt::send_bank_append(
+                &request.id,
+                request.action.name(),
+                params,
+                &_config,
+                &native,
+            )
+            .await;
+        }
         _ => {}
     }
     native

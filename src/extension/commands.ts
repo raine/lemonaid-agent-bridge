@@ -15,6 +15,7 @@ type TransferAction =
   | "receipts.create"
   | "receipts.attach"
   | "bank-statements.prepare"
+  | "bank-statements.append"
   | "receipts.pdf.download"
   | "invoices.pdf.download"
   | "invoices.attachment.download"
@@ -47,6 +48,8 @@ export class CommandService {
         this.api.payrollInventory(auth, params),
       "payroll.record.get": (auth, params) =>
         this.api.payrollRecord(auth, params),
+      "bank-statements.append.preview": (auth, params) =>
+        this.api.inspectBankStatementTarget(auth, params),
     };
   }
 
@@ -58,6 +61,7 @@ export class CommandService {
       action === "receipts.create" ||
       action === "receipts.attach" ||
       action === "bank-statements.prepare" ||
+      action === "bank-statements.append" ||
       action === "receipts.pdf.download" ||
       action === "invoices.pdf.download" ||
       action === "invoices.attachment.download" ||

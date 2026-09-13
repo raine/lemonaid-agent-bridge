@@ -50,13 +50,9 @@ impl HostProcess {
                     "receipts.attachments.write".into(),
                 ]
             } else {
-                vec!["profile.read".into()]
+                vec!["profile.read".into(), "bank-statements.write".into()]
             },
-            upload_roots: if receipts {
-                vec![directory.path().to_owned()]
-            } else {
-                vec![]
-            },
+            upload_roots: vec![directory.path().to_owned()],
             export_roots: vec![],
             extension_directory: None,
             max_file_bytes: 25 * 1024 * 1024,
@@ -548,6 +544,63 @@ fn isolated_receipt_cli_previews_transfers_full_size_and_recovers_after_rejectio
     host.finish_receipt(&preview["id"]);
     cli_result(cli, true);
     host.assert_no_native();
+    host.close_input();
+    host.wait_for_exit();
+}
+
+#[test]
+fn bank_statement_append_preview_is_metadata_only_and_confirmation_carries_target() {
+    let mut host = HostProcess::spawn();
+    let path = host._directory.path().join("additional.pdf");
+    let bytes = receipt_pdf(None);
+    fs::write(&path, &bytes).unwrap();
+    let file = path.to_str().unwrap();
+    let base = [
+        "bank-statements",
+        "append",
+        "--id",
+        "statement-1",
+        "--file",
+        file,
+        "--month",
+        "2026-07",
+    ];
+    let cli = host.cli(&base);
+    let preview = host.read_native();
+    assert_eq!(preview["type"], "command");
+    assert_eq!(preview["action"], "bank-statements.append.preview");
+    assert_eq!(preview["params"]["recordId"], "statement-1");
+    assert_eq!(
+        preview["params"]["file"]["canonicalPath"],
+        fs::canonicalize(&path).unwrap().to_str().unwrap()
+    );
+    assert!(preview["params"]["file"]["sha256"].is_string());
+    host.assert_no_native();
+    host.send_native(&json!({"type":"result", "id":preview["id"], "ok":true,
+        "data":{"dryRun":true,"activeAttachmentCount":2}}));
+    let output = cli_result(cli, true);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["activeAttachmentCount"],
+        2
+    );
+
+    let args: Vec<_> = base.into_iter().chain(["--yes"]).collect();
+    let cli = host.cli(&args);
+    let start = host.read_native();
+    assert_eq!(start["type"], "receipt_start");
+    assert_eq!(start["action"], "bank-statements.append");
+    assert_eq!(start["params"]["recordId"], "statement-1");
+    for _ in 0..start["chunkCount"].as_u64().unwrap() {
+        assert_eq!(host.read_native()["type"], "receipt_chunk");
+    }
+    assert_eq!(host.read_native()["type"], "receipt_end");
+    host.send_native(&json!({"type":"result", "id":start["id"], "ok":true,
+        "data":{"saved":true,"recordId":"statement-1"}}));
+    let output = cli_result(cli, true);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()["saved"],
+        true
+    );
     host.close_input();
     host.wait_for_exit();
 }

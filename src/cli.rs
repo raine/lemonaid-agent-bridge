@@ -8,8 +8,8 @@ use crate::client::{BridgeClient, sanitize_terminal_text};
 use crate::config::{BridgeConfig, SUPPORTED_CAPABILITIES, config_path, load_config};
 use crate::install::{HostRestartStatus, InstallOptions, InstallResult, install_bridge};
 use crate::protocol::{
-    Action, BankStatementPrepareParams, DocumentPdfParams, EmptyParams, HOST_BUILD_VERSION,
-    InvoiceAttachmentDownloadParams, InvoiceInventoryParams, InvoiceListParams,
+    Action, BankStatementAppendParams, BankStatementPrepareParams, DocumentPdfParams, EmptyParams,
+    HOST_BUILD_VERSION, InvoiceAttachmentDownloadParams, InvoiceInventoryParams, InvoiceListParams,
     InvoicePdfDownloadParams, NATIVE_PROTOCOL_VERSION, PayrollFileDownloadParams,
     PayrollInventoryParams, PayrollRecordParams, ReceiptListParams, ReceiptSaveParams,
     RecordDownloadParams, RecordParams, ReportParams, ReportPdfParams, document_types,
@@ -86,7 +86,7 @@ enum Command {
         #[command(subcommand)]
         command: PayrollCommand,
     },
-    /// Prepare a bank statement in Lemonaid's own upload form
+    /// Prepare a new bank statement or append a PDF to an existing one
     BankStatements {
         #[command(subcommand)]
         command: BankStatementsCommand,
@@ -585,6 +585,8 @@ struct PayrollDownloadArgs {
 enum BankStatementsCommand {
     /// Validate or prepare one PDF statement for a monthly record
     Prepare(BankStatementPrepareArgs),
+    /// Preview or upload and save a PDF attachment to an existing bank statement
+    Append(BankStatementAppendArgs),
 }
 
 #[derive(Args)]
@@ -594,6 +596,20 @@ struct BankStatementPrepareArgs {
     #[arg(long, value_parser = parse_month)]
     month: String,
     /// Perform the browser preparation after validating the preview
+    #[arg(long)]
+    yes: bool,
+}
+
+#[derive(Args)]
+struct BankStatementAppendArgs {
+    /// Stable Lemonaid record ID of the existing bank statement
+    #[arg(long)]
+    id: String,
+    #[arg(long)]
+    file: PathBuf,
+    #[arg(long, value_parser = parse_month)]
+    month: String,
+    /// Upload and save the PDF without replacing existing attachments
     #[arg(long)]
     yes: bool,
 }
@@ -852,6 +868,24 @@ pub async fn run() -> Result<()> {
                     statement_month: args.month,
                     confirmed: true,
                 })
+            }
+            BankStatementsCommand::Append(args) => {
+                let statement = resolve_bookkeeping_file(
+                    &config.upload_roots,
+                    config.max_file_bytes,
+                    &args.file,
+                )?;
+                let params = BankStatementAppendParams {
+                    record_id: args.id,
+                    file_path: statement.path,
+                    statement_month: args.month,
+                    confirmed: args.yes,
+                };
+                if args.yes {
+                    Action::BankStatementAppend(params)
+                } else {
+                    Action::BankStatementAppendPreview(params)
+                }
             }
         },
         Command::Payroll { command } => match command {
@@ -1485,6 +1519,20 @@ mod tests {
                 "--month",
                 "2026-07",
                 "--yes",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "lemonaid",
+                "bank-statements",
+                "append",
+                "--id",
+                "stable-record-id",
+                "--file",
+                "/tmp/statement.pdf",
+                "--month",
+                "2026-07",
             ])
             .is_ok()
         );

@@ -43,7 +43,7 @@ function normalizeServerTimestamps(value: unknown): unknown {
   }
   return value;
 }
-function harness(attachment = false) {
+function harness(attachment = false, bankStatement = false) {
   const config = {
     nativeProtocolVersion: 2,
     extensionBuildId: "a".repeat(64),
@@ -56,6 +56,7 @@ function harness(attachment = false) {
         "receipts.read",
         "receipts.write",
         "receipts.attachments.write",
+        "bank-statements.write",
       ],
       extensionBuildId: config.extensionBuildId,
       maxFileBytes: 25 * 1024 * 1024,
@@ -90,7 +91,15 @@ function harness(attachment = false) {
         ]),
       ),
     };
-    snapshot.category = "purchase";
+    snapshot.category = bankStatement ? "bank" : "purchase";
+    if (bankStatement) {
+      snapshot.rawRecord.fields.maksutapa = { integerValue: "47" };
+      snapshot.rawRecord.fields.p = { integerValue: "260701" };
+      snapshot.record.fields.maksutapa = 47;
+      snapshot.record.fields.p = 260701;
+      intent.statementMonth = "2026-07";
+      intent.file.fileName = "additional.pdf";
+    }
     intent.recordId = "existing-1";
     intent.date = null;
     intent.amount = null;
@@ -249,7 +258,13 @@ function harness(attachment = false) {
     data?: Uint8Array,
   ): Promise<Record<string, unknown>> =>
     service.run(
-      attachment ? "receipts.attach" : "receipts.create",
+      bankStatement
+        ? value.confirmed
+          ? "bank-statements.append"
+          : "bank-statements.append.preview"
+        : attachment
+          ? "receipts.attach"
+          : "receipts.create",
       value as unknown as Record<string, unknown>,
       data,
     ) as Promise<Record<string, unknown>>;
@@ -258,7 +273,7 @@ function harness(attachment = false) {
     return {
       ...intent,
       confirmed: true,
-      authorization: preview.authorization as string,
+      authorization: bankStatement ? null : (preview.authorization as string),
     };
   };
   return {
@@ -488,6 +503,38 @@ describe("request-based receipt saving without DOM", () => {
     await expect(h.run(confirmed, h.bytes)).rejects.toThrow();
     expect(h.calls).toHaveLength(0);
   });
+});
+
+test("bank statement append previews without transfer then uploads and atomically saves additively", async () => {
+  const h = harness(true, true);
+  const original = structuredClone(h.snapshot.rawRecord!);
+  const preview = await h.run();
+  expect(preview).not.toHaveProperty("saved");
+  const confirmed = { ...h.intent, confirmed: true };
+  expect(h.calls).toHaveLength(0);
+  const result = await h.run(confirmed, h.bytes);
+  expect(result).toMatchObject({
+    saved: true,
+    originalUploaded: true,
+    receiptCommitted: true,
+    recordId: "existing-1",
+  });
+  expect(
+    h.calls.filter((call) => call.url.includes("firebasestorage")),
+  ).toHaveLength(1);
+  expect(h.calls.filter((call) => call.url.endsWith(":commit"))).toHaveLength(
+    1,
+  );
+  const saved = [...h.documents.values()].find((value) =>
+    value.name.endsWith("/kuitit/existing-1"),
+  )!;
+  for (const key of ["sum", "selite", "maksutapa", "kuvakansio"])
+    expect(saved.fields[key]).toEqual(original.fields[key]);
+  expect(
+    Object.keys(
+      (saved.fields.alkuperaiset!.mapValue as { fields: object }).fields,
+    ),
+  ).toHaveLength(2);
 });
 
 test("attachment saves only additive originals/pages with exact version and existing notes preserved", async () => {

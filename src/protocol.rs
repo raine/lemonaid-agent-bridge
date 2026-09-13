@@ -194,6 +194,15 @@ pub struct BankStatementPrepareParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BankStatementAppendParams {
+    pub record_id: String,
+    pub file_path: PathBuf,
+    pub statement_month: String,
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReceiptSaveParams {
     pub file_path: PathBuf,
     pub date: Option<String>,
@@ -299,6 +308,8 @@ pub enum Action {
     PayrollRecordGet(PayrollRecordParams),
     PayrollFileDownload(PayrollFileDownloadParams),
     BankStatementPrepare(BankStatementPrepareParams),
+    BankStatementAppendPreview(BankStatementAppendParams),
+    BankStatementAppend(BankStatementAppendParams),
     ReceiptCreate(ReceiptSaveParams),
     ReceiptAttach(ReceiptSaveParams),
 }
@@ -326,6 +337,8 @@ impl Action {
             Self::PayrollRecordGet(_) => "payroll.record.get",
             Self::PayrollFileDownload(_) => "payroll.file.download",
             Self::BankStatementPrepare(_) => "bank-statements.prepare",
+            Self::BankStatementAppendPreview(_) => "bank-statements.append.preview",
+            Self::BankStatementAppend(_) => "bank-statements.append",
             Self::ReceiptCreate(_) => "receipts.create",
             Self::ReceiptAttach(_) => "receipts.attach",
         }
@@ -352,6 +365,9 @@ impl Action {
             Self::PayrollRecordGet(params) => serde_json::to_value(params),
             Self::PayrollFileDownload(params) => serde_json::to_value(params),
             Self::BankStatementPrepare(params) => serde_json::to_value(params),
+            Self::BankStatementAppendPreview(params) | Self::BankStatementAppend(params) => {
+                serde_json::to_value(params)
+            }
             Self::ReceiptCreate(params) | Self::ReceiptAttach(params) => {
                 serde_json::to_value(params)
             }
@@ -544,25 +560,31 @@ impl Action {
             }
             "bank-statements.prepare" => {
                 let params: BankStatementPrepareParams = decode(params)?;
-                ensure!(
-                    params.file_path.is_absolute(),
-                    "Bank statement path must be absolute."
-                );
-                ensure!(
-                    params.statement_month.len() == 7
-                        && params.statement_month.as_bytes().get(4) == Some(&b'-')
-                        && NaiveDate::parse_from_str(
-                            &format!("{}-01", params.statement_month),
-                            "%Y-%m-%d"
-                        )
-                        .is_ok(),
-                    "Statement month must use YYYY-MM."
-                );
+                validate_statement_file(&params.file_path, &params.statement_month)?;
                 ensure!(
                     params.confirmed,
                     "Bank statement preparation requires explicit confirmation."
                 );
                 Ok(Self::BankStatementPrepare(params))
+            }
+            "bank-statements.append.preview" | "bank-statements.append" => {
+                let params: BankStatementAppendParams = decode(params)?;
+                validate_record_id(&params.record_id)?;
+                validate_statement_file(&params.file_path, &params.statement_month)?;
+                let confirmed = name == "bank-statements.append";
+                ensure!(
+                    params.confirmed == confirmed,
+                    if confirmed {
+                        "Bank statement append requires --yes to upload and save."
+                    } else {
+                        "Bank statement append preview cannot be confirmed."
+                    }
+                );
+                Ok(if confirmed {
+                    Self::BankStatementAppend(params)
+                } else {
+                    Self::BankStatementAppendPreview(params)
+                })
             }
             _ => bail!("Unsupported local bridge action."),
         }
@@ -605,6 +627,17 @@ fn validate_result_limit(value: u16) -> Result<()> {
 fn validated_record(params: RecordParams) -> Result<RecordParams> {
     validate_record_id(&params.record_id)?;
     Ok(params)
+}
+
+fn validate_statement_file(path: &Path, month: &str) -> Result<()> {
+    ensure!(path.is_absolute(), "Bank statement path must be absolute.");
+    ensure!(
+        month.len() == 7
+            && month.as_bytes().get(4) == Some(&b'-')
+            && NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d").is_ok(),
+        "Statement month must use YYYY-MM."
+    );
+    Ok(())
 }
 
 fn validate_record_id(value: &str) -> Result<()> {
@@ -799,6 +832,15 @@ mod tests {
             allow_duplicate: false,
             allow_existing_attachments: false,
         }
+    }
+
+    #[test]
+    fn bank_statement_append_requires_stable_target_and_valid_month() {
+        assert!(validate_record_id("record_1-safe").is_ok());
+        assert!(validate_record_id("wrong/scope").is_err());
+        assert!(validate_statement_file(Path::new("/approved/file.pdf"), "2026-07").is_ok());
+        assert!(validate_statement_file(Path::new("relative.pdf"), "2026-07").is_err());
+        assert!(validate_statement_file(Path::new("/approved/file.pdf"), "2026-13").is_err());
     }
 
     #[test]

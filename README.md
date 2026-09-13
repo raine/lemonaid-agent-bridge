@@ -117,7 +117,7 @@ Each operation requires its capability to be enabled during setup.
 | `documents.read`             | List company documents by fiscal year                            |
 | `payroll.read`               | List and inspect payroll records                                 |
 | `files.download`             | Download files when the matching read capability is also enabled |
-| `bank-statements.write`      | Prepare a bank statement form without saving it                  |
+| `bank-statements.write`      | Prepare a new form or save a PDF to an existing statement         |
 
 `files.download` requires an approved download folder. Each PDF upload
 capability requires an approved upload folder. Enabling `bank-statements.write`
@@ -398,7 +398,9 @@ If recovery cannot verify the save, new uploads remain blocked. Inspect the
 identified receipt in Lemonaid and contact the bridge maintainer. Do not clear
 the journal or repeat the write blindly.
 
-## Prepare a bank statement
+## Bank statements
+
+### Prepare a new statement
 
 Run a dry run first:
 
@@ -411,6 +413,34 @@ lemonaid bank-statements prepare \
 Check the preview, then repeat the command with `--yes`. The bridge opens the
 bank-statement page, selects the PDF, fills the month, and stops. Verify the
 company, file, and month in Chrome before clicking Save.
+
+### Append to an existing statement
+
+Use the statement's stable record ID:
+
+```sh
+lemonaid bank-statements append \
+  --id RECORD_ID \
+  --file /absolute/path/to/additional-statement.pdf \
+  --month 2026-07
+```
+
+The preview reads only the specified statement for the configured company. It
+reports the canonical PDF path, filename, size, SHA-256 checksum, record ID, statement
+month, and active attachment count. It does not upload or save the PDF. The
+command rejects a filename already used by an existing attachment. Existing
+attachments do not include checksums, so the preview cannot detect an identical
+file with a different name.
+
+After checking the preview, repeat the same command with `--yes`. The bridge
+rechecks the PDF and statement, then uploads and saves the PDF while preserving
+existing attachments and accounting fields. Treat the operation as successful
+only when the result contains `saved: true`.
+
+If an upload or save has a partial or uncertain result, the PDF may remain on
+the server and the bridge blocks further uploads. Do not retry. Keep the
+returned operation, original, and history IDs, inspect the statement in
+Lemonaid, and contact the bridge maintainer.
 
 ## Troubleshooting
 
@@ -446,8 +476,8 @@ stalled process. Preserve any unresolved operation journal.
 - Downloads and uploads stay within explicitly approved folders.
 - Downloads never replace existing files.
 - Receipt uploads and saves require a preview and explicit authorization.
-- Bank statement preparation requires explicit confirmation and leaves Save to
-  you.
+- Bank statement form preparation leaves Save to you. Confirmed append uploads
+  and saves the PDF while preserving existing attachments and accounting fields.
 
 ## Related project
 

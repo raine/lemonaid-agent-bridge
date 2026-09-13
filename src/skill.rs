@@ -186,6 +186,8 @@ mod tests {
         assert!(SKILL_BODY.contains("explicit authorization"));
         assert!(SKILL_BODY.contains("bank-statements.write"));
         assert!(SKILL_BODY.contains("lemonaid bank-statements prepare"));
+        assert!(SKILL_BODY.contains("lemonaid bank-statements append"));
+        assert!(SKILL_BODY.contains("result contains `saved: true`"));
         assert!(SKILL_BODY.contains("saved: false"));
         assert!(SKILL_BODY.contains("SHA-256"));
         assert!(SKILL_BODY.contains("claim that Lemonaid contains"));

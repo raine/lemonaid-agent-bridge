@@ -28,10 +28,53 @@ pub async fn send(
     send_prepared(id, action, params, file, native).await
 }
 
+pub async fn send_bank_append(
+    id: &str,
+    action: &str,
+    params: &crate::protocol::BankStatementAppendParams,
+    config: &BridgeConfig,
+    native: &Forwarder,
+) -> Result<()> {
+    let canonical_path = std::fs::canonicalize(&params.file_path)?;
+    let file = ReceiptFile::prepare(
+        &config.upload_roots,
+        config.max_file_bytes.min(25 * 1024 * 1024),
+        &params.file_path,
+    )
+    .await?;
+    let intent = json!({
+        "date": null,
+        "amount": null,
+        "paymentSource": null,
+        "note": null,
+        "recordId": params.record_id,
+        "statementMonth": params.statement_month,
+        "confirmed": params.confirmed,
+        "authorization": null,
+        "allowDuplicate": false,
+        "allowExistingAttachments": true,
+        "canonicalPath": canonical_path,
+    });
+    send_intent(id, action, intent, params.confirmed, file, native).await
+}
+
 async fn send_prepared(
     id: &str,
     action: &str,
     params: &ReceiptSaveParams,
+    file: ReceiptFile,
+    native: &Forwarder,
+) -> Result<()> {
+    let mut intent = serde_json::to_value(params)?;
+    intent.as_object_mut().unwrap().remove("filePath");
+    send_intent(id, action, intent, params.confirmed, file, native).await
+}
+
+async fn send_intent(
+    id: &str,
+    action: &str,
+    mut intent: serde_json::Value,
+    confirmed: bool,
     mut file: ReceiptFile,
     native: &Forwarder,
 ) -> Result<()> {
@@ -40,13 +83,15 @@ async fn send_prepared(
         let pages = crate::receipt_pdf::inspect(&file.bytes).await?;
         let sha256 = hex::encode(Sha256::digest(&file.bytes));
         let md5 = base64::engine::general_purpose::STANDARD.encode(Md5::digest(&file.bytes));
-        let mut intent = serde_json::to_value(params)?;
-        intent.as_object_mut().unwrap().remove("filePath");
+        let canonical_path = intent
+            .as_object_mut()
+            .and_then(|value| value.remove("canonicalPath"));
         intent["file"] = json!({
+            "canonicalPath": canonical_path,
             "fileName": file.file_name, "size": file.size, "sha256": sha256, "md5": md5, "pages": pages,
         });
         file.ensure_path_identity().await?;
-        if !params.confirmed {
+        if !confirmed {
             return Ok::<_, anyhow::Error>(json!({"type":"command", "id":id, "action":action, "params":intent}));
         }
         native.send(json!({

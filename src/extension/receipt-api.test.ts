@@ -173,6 +173,109 @@ describe("read-only receipt preview evidence", () => {
   });
 });
 
+describe("bank statement append inspection", () => {
+  function bankDocument(overrides: Record<string, unknown> = {}) {
+    const value: ReturnType<typeof document> & {
+      fields: Record<string, unknown>;
+    } = document("statement-1", "customer-1", 260701);
+    value.fields = {
+      ...value.fields,
+      avain: { stringValue: "statement-1" },
+      type: { stringValue: "tosite" },
+      maksutapa: { integerValue: "47" },
+      kuvakansio: { stringValue: "folder-1" },
+      alkuperaiset: {
+        mapValue: {
+          fields: {
+            original1: {
+              mapValue: {
+                fields: {
+                  avain: { stringValue: "original1" },
+                  kuvakansio: { stringValue: "folder-1" },
+                  nimi: { stringValue: "existing.pdf" },
+                  fileEnding: { stringValue: "pdf" },
+                  kasitelty: { booleanValue: true },
+                },
+              },
+            },
+          },
+        },
+      },
+      kuvat: {
+        mapValue: {
+          fields: {
+            original1_1: {
+              mapValue: {
+                fields: {
+                  avain: { stringValue: "original1_1" },
+                  alkuperaisenAvain: { stringValue: "original1" },
+                  jarjestys: { integerValue: "1" },
+                  poistettu: { booleanValue: false },
+                  type: { stringValue: "jpg" },
+                },
+              },
+            },
+          },
+        },
+      },
+      ...overrides,
+    };
+    return value;
+  }
+  const params = (fileName = "new.pdf") => ({
+    recordId: "statement-1",
+    statementMonth: "2026-07",
+    file: {
+      canonicalPath: "/approved/new.pdf",
+      fileName,
+      size: 123,
+      sha256: "a".repeat(64),
+    },
+  });
+
+  test("returns metadata-only active attachment inventory from the exact target", async () => {
+    const h = harness([bankDocument()]);
+    const preview = await h.api.inspectBankStatementTarget(auth, params());
+    expect(preview).toMatchObject({
+      dryRun: true,
+      canonicalPath: "/approved/new.pdf",
+      fileName: "new.pdf",
+      size: 123,
+      recordId: "statement-1",
+      statementMonth: "2026-07",
+      activeAttachmentCount: 1,
+    });
+    expect(h.calls.every((call) => call.method === "GET")).toBe(true);
+  });
+
+  test("rejects duplicate names, month/category/deletion/lock and malformed inventory", async () => {
+    await expect(
+      harness([bankDocument()]).api.inspectBankStatementTarget(
+        auth,
+        params("existing.pdf"),
+      ),
+    ).rejects.toThrow("already has");
+    await expect(
+      harness([bankDocument()]).api.inspectBankStatementTarget(auth, {
+        ...params(),
+        statementMonth: "2026-08",
+      }),
+    ).rejects.toThrow("month");
+    for (const fields of [
+      { maksutapa: { integerValue: "1" } },
+      { poistettu: { booleanValue: true } },
+      { lukittu: { booleanValue: true } },
+      { alkuperaiset: { stringValue: "broken" } },
+    ])
+      await expect(
+        harness([bankDocument(fields)]).api.inspectBankStatementTarget(
+          auth,
+          params(),
+        ),
+      ).rejects.toThrow();
+  });
+});
+
 describe("receipt Auth scope", () => {
   test.each([
     { clientid: "another-customer" },

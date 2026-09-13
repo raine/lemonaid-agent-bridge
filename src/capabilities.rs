@@ -2,7 +2,7 @@ use serde::ser::{Serialize, SerializeMap, Serializer};
 
 use crate::protocol::Action;
 
-pub const ACTION_CAPABILITIES: [(&str, &[&str]); 21] = [
+pub const ACTION_CAPABILITIES: [(&str, &[&str]); 23] = [
     ("doctor", &[]),
     ("receipts.create", &["receipts.read", "receipts.write"]),
     (
@@ -39,6 +39,8 @@ pub const ACTION_CAPABILITIES: [(&str, &[&str]); 21] = [
     ("payroll.record.get", &["payroll.read"]),
     ("payroll.file.download", &["payroll.read", "files.download"]),
     ("bank-statements.prepare", &["bank-statements.write"]),
+    ("bank-statements.append.preview", &["bank-statements.write"]),
+    ("bank-statements.append", &["bank-statements.write"]),
 ];
 
 pub fn required_capabilities(action: &Action) -> &'static [&'static str] {
@@ -62,7 +64,9 @@ pub fn required_capabilities(action: &Action) -> &'static [&'static str] {
         Action::DocumentsPdfDownload(_) => &["documents.read", "files.download"],
         Action::PayrollInventory(_) | Action::PayrollRecordGet(_) => &["payroll.read"],
         Action::PayrollFileDownload(_) => &["payroll.read", "files.download"],
-        Action::BankStatementPrepare(_) => &["bank-statements.write"],
+        Action::BankStatementPrepare(_)
+        | Action::BankStatementAppendPreview(_)
+        | Action::BankStatementAppend(_) => &["bank-statements.write"],
     }
 }
 

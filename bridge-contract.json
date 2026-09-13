@@ -40,6 +40,8 @@
     "payroll.record.get": ["payroll.read"],
     "payroll.file.download": ["payroll.read", "files.download"],
     "bank-statements.prepare": ["bank-statements.write"],
+    "bank-statements.append.preview": ["bank-statements.write"],
+    "bank-statements.append": ["bank-statements.write"],
     "receipts.create": ["receipts.read", "receipts.write"],
     "receipts.attach": ["receipts.read", "receipts.attachments.write"]
   },

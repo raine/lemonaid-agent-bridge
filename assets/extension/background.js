@@ -23,7 +23,9 @@
     "payroll.inventory": ["payroll.read"],
     "payroll.record.get": ["payroll.read"],
     "payroll.file.download": ["payroll.read", "files.download"],
-    "bank-statements.prepare": ["bank-statements.write"]
+    "bank-statements.prepare": ["bank-statements.write"],
+    "bank-statements.append.preview": ["bank-statements.write"],
+    "bank-statements.append": ["bank-statements.write"]
   };
   var supportedCapabilities = new Set(Object.values(actionCapabilities).flat());
   function isBridgeAction(action) {
@@ -55,14 +57,15 @@
         "reports.get": (auth, params) => this.api.report(auth, params),
         "documents.list": (auth) => this.api.listDocuments(auth),
         "payroll.inventory": (auth, params) => this.api.payrollInventory(auth, params),
-        "payroll.record.get": (auth, params) => this.api.payrollRecord(auth, params)
+        "payroll.record.get": (auth, params) => this.api.payrollRecord(auth, params),
+        "bank-statements.append.preview": (auth, params) => this.api.inspectBankStatementTarget(auth, params)
       };
     }
     async handle(message) {
       const action = message.action || "";
       if (!isBridgeAction(action))
         throw new Error("The local helper requested an unsupported action.");
-      if (action === "receipts.create" || action === "receipts.attach" || action === "bank-statements.prepare" || action === "receipts.pdf.download" || action === "invoices.pdf.download" || action === "invoices.attachment.download" || action === "reports.pdf.download" || action === "documents.pdf.download" || action === "payroll.file.download")
+      if (action === "receipts.create" || action === "receipts.attach" || action === "bank-statements.prepare" || action === "bank-statements.append" || action === "receipts.pdf.download" || action === "invoices.pdf.download" || action === "invoices.attachment.download" || action === "reports.pdf.download" || action === "documents.pdf.download" || action === "payroll.file.download")
         throw new Error("This action requires a native file transfer.");
       const requirements = requiredCapabilities(action);
       if (!requirements)
@@ -71,6 +74,412 @@
       const auth = await this.requestAuth();
       return this.handlers[action](auth, message.params || {});
     }
+  }
+
+  // src/extension/receipt-policy.ts
+  var receiptSideEffects = "Authorization permits PDF storage upload, record/history/mapping writes and a processing job. Uploaded originals can remain if save fails. No automatic upload/write retry or deletion is performed. Backend processing is not verified. Duplicate checking is not globally serializable.";
+  function minorUnits(value) {
+    if (typeof value !== "string" || !/^\d{1,6}(?:[.,]\d{1,2})?$/.test(value))
+      throw new Error("Amount must use a decimal point or comma and at most two decimals.");
+    const [whole = "", fraction = ""] = value.split(/[.,]/);
+    const minor = Number(whole) * 100 + Number(fraction.padEnd(2, "0"));
+    if (minor < 1 || minor > 99999999)
+      throw new Error("Amount must be between 0.01 and 999999.99.");
+    return minor;
+  }
+  function calendarDate(value) {
+    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value) || new Date(`${value}T12:00:00Z`).toISOString().slice(0, 10) !== value)
+      throw new Error("A Gregorian YYYY-MM-DD date is required.");
+    return value;
+  }
+  function validateReceiptIntent(value, attachment, bankStatement = false) {
+    const intent = value;
+    const file = intent.file;
+    if (!file || !Number.isSafeInteger(file.pages) || file.pages < 1 || file.pages > 100 || typeof file.fileName !== "string" || !/^[^/\\]{1,251}\.pdf$/i.test(file.fileName) || file.fileName.includes("\x00") || !Number.isSafeInteger(file.size) || file.size < 5 || file.size > 25 * 1024 * 1024 || !/^[a-f0-9]{64}$/.test(file.sha256) || !/^[A-Za-z0-9+/]{22}==$/.test(file.md5))
+      throw new Error("Invalid PDF metadata.");
+    if (typeof intent.confirmed !== "boolean" || typeof intent.allowDuplicate !== "boolean" || typeof intent.allowExistingAttachments !== "boolean" || !bankStatement && intent.confirmed !== (typeof intent.authorization === "string") || bankStatement && intent.authorization !== null)
+      throw new Error("Explicit preview authorization is required.");
+    if (attachment) {
+      if (!intent.recordId || !/^[A-Za-z0-9_-]{1,160}$/.test(intent.recordId) || intent.date !== null || intent.amount !== null || intent.paymentSource !== null || intent.note !== null || intent.allowDuplicate || (bankStatement ? !/^\d{4}-(0[1-9]|1[0-2])$/.test(intent.statementMonth || "") : intent.statementMonth !== undefined))
+        throw new Error("Attachment preparation cannot edit notes or accounting details.");
+    } else {
+      calendarDate(intent.date);
+      const today = new Date;
+      const boundary = (months) => {
+        const date = new Date(today.getFullYear(), today.getMonth() + months, 1);
+        const lastDay = new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate();
+        return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(Math.min(today.getDate(), lastDay)).padStart(2, "0")}`;
+      };
+      if (intent.date < boundary(-48) || intent.date > boundary(12))
+        throw new Error("Purchase date is outside the portal's rolling 48-month past / 12-month future window.");
+      minorUnits(intent.amount);
+      if (!["personal", "company"].includes(intent.paymentSource || "") || intent.recordId !== null || intent.allowExistingAttachments || intent.note !== null && (typeof intent.note !== "string" || intent.note.length > 4000))
+        throw new Error("Invalid purchase details.");
+    }
+    return intent;
+  }
+  function canonical(value) {
+    if (Array.isArray(value))
+      return `[${value.map(canonical).join(",")}]`;
+    if (value && typeof value === "object")
+      return `{${Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(",")}}`;
+    return JSON.stringify(value) ?? "null";
+  }
+  function intentBinding(intent) {
+    const {
+      confirmed: _confirmed,
+      authorization: _authorization,
+      ...details
+    } = intent;
+    return canonical(details);
+  }
+  function assessReceipt(intent, snapshot, bankStatement = false) {
+    const blockers = [];
+    const duplicates = [];
+    if (intent.recordId) {
+      const record = snapshot.record;
+      if (!record || record.id !== intent.recordId)
+        throw new Error("Exact attachment target is missing.");
+      if (snapshot.category !== (bankStatement ? "bank" : "purchase") || record.fields.type !== "tosite")
+        throw new Error("Only plain purchase receipts support additive save. Invoice, payment and other categories are unsupported.");
+      if (["x", "m", "w", "b", "maksutiedot"].some((key) => record.fields[key] != null))
+        throw new Error("Receipt requires a workflow transition, not an additive attachment save.");
+      if (record.fields.poistettu === true || record.fields.l || record.fields.lukittu === true)
+        throw new Error("Deleted or locked receipts cannot receive attachments.");
+      if (typeof record.fields.kuvakansio !== "string" || !/^[A-Za-z0-9_-]+$/.test(record.fields.kuvakansio))
+        throw new Error("Target has no supported original storage folder.");
+      if (Object.keys(record.fields.alkuperaiset || {}).length && !intent.allowExistingAttachments)
+        blockers.push("Existing originals require --allow-existing-attachments and a new preview.");
+    } else {
+      if (snapshot.complete !== true || snapshot.queriedMonths !== 1 || !Array.isArray(snapshot.records))
+        throw new Error("Duplicate search is incomplete; overrides cannot bypass it.");
+      for (const record of snapshot.records) {
+        const amount = record.fields.sum ?? record.fields.summa;
+        if (typeof amount !== "number" || !Number.isFinite(amount))
+          throw new Error("Duplicate search contains an unusable amount; refusing preparation.");
+        if (Math.abs(amount * 100 - Math.round(amount * 100)) > 0.000001)
+          throw new Error("Duplicate search contains an imprecise amount; refusing preparation.");
+        if (Math.abs(Math.round(amount * 100)) === minorUnits(intent.amount))
+          duplicates.push(record);
+      }
+      if (duplicates.length && !intent.allowDuplicate)
+        blockers.push("Same-date, same-amount receipts require --allow-duplicate and a new preview.");
+    }
+    return { blockers, duplicates };
+  }
+
+  class ReceiptAuthorizations {
+    preview = null;
+    issue(intent, snapshot, tabId, now = Date.now()) {
+      const token = crypto.randomUUID();
+      this.preview = {
+        token,
+        binding: intentBinding(intent),
+        snapshot: canonical(snapshot),
+        tabId,
+        expires: now + 600000
+      };
+      return token;
+    }
+    consume(intent, snapshot, tabId, now = Date.now()) {
+      const preview = this.preview;
+      this.preview = null;
+      if (!preview || !intent.confirmed || preview.token !== intent.authorization || now >= preview.expires || preview.tabId !== tabId || preview.binding !== intentBinding(intent) || preview.snapshot !== canonical(snapshot))
+        throw new Error("Preview expired or file, company, tab, target, details, or duplicate inventory changed. Obtain a new preview; no upload attempted.");
+    }
+    clear() {
+      this.preview = null;
+    }
+  }
+
+  // src/extension/receipt-record.ts
+  function receiptIndex(fields) {
+    const date = fields.localPvm;
+    const saved = new Date(fields.tallennettuKannykassa);
+    const days = (y, m, d) => Math.round((Date.UTC(y, m - 1, d) - Date.UTC(2017, 9, 23)) / 86400000);
+    const text = Array.from(typeof fields.selite === "string" ? fields.selite.trim() : "").slice(0, 250).join().trim();
+    const values = {
+      a: days(date.year, date.month, date.day),
+      b: Array.from(text.toLowerCase().replace(/\s+/g, "")).slice(0, 30).join(""),
+      c: fields.summa,
+      d: fields.alvVahennysoikeus,
+      e: fields.maksutapa,
+      f: days(saved.getFullYear(), saved.getMonth() + 1, saved.getDate())
+    };
+    const month = `${String(date.year).slice(2)}p${date.month - 1}`;
+    const method = `m${Number(fields.maksutapa)}`;
+    const removed = fields.poistettu ? "r0" : "r1";
+    const scopes = [
+      "",
+      month,
+      method,
+      removed,
+      method + month,
+      removed + month,
+      removed + method,
+      removed + method + month
+    ];
+    const output = {};
+    const add = (suffix) => {
+      for (const [key, value] of Object.entries(values))
+        for (const scope of scopes)
+          output[key + scope + suffix] = value;
+    };
+    const index = (input, level) => {
+      add("");
+      const clean = input.replace(/[\u2000-\u206F\u2E00-\u2E7F\\'!"#$%&()*+,\-./:;<=>?@[\]^_`{|}~]/g, " ");
+      for (const word of clean.replace(/\s+/g, " ").toLowerCase().split(" ")) {
+        let prefix2 = "";
+        for (const char of word) {
+          prefix2 += char;
+          if (prefix2.length > level)
+            add(prefix2);
+        }
+      }
+      let prefix = "";
+      for (const char of clean.replace(/\s+/g, "").toLowerCase().substring(0, 30)) {
+        prefix += char;
+        if (prefix.length > level)
+          add(prefix);
+      }
+    };
+    index(text, 2);
+    index(`s${Math.abs(Number(fields.sum)).toFixed(2).replace(".", "_d_")}`, 1);
+    return output;
+  }
+  function encodeFields(fields) {
+    const encode = (value) => {
+      if (value === null)
+        return { nullValue: null };
+      if (typeof value === "string")
+        return { stringValue: value };
+      if (typeof value === "boolean")
+        return { booleanValue: value };
+      if (typeof value === "number" && Number.isFinite(value))
+        return Number.isInteger(value) ? { integerValue: String(value) } : { doubleValue: value };
+      if (Array.isArray(value))
+        return { arrayValue: { values: value.map(encode) } };
+      if (value && typeof value === "object")
+        return { mapValue: { fields: encodeFields(value) } };
+      throw new Error("Unsupported receipt field encoding.");
+    };
+    return Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, encode(value)]));
+  }
+  function wireMap(value) {
+    if (!value || Object.keys(value).length !== 1 || !value.mapValue || typeof value.mapValue !== "object" || Array.isArray(value.mapValue))
+      throw new Error("Existing attachment inventory is not a Firestore map.");
+    const map = value.mapValue;
+    if (Object.keys(map).some((key) => key !== "fields") || map.fields !== undefined && (!map.fields || typeof map.fields !== "object" || Array.isArray(map.fields)))
+      throw new Error("Existing attachment map is malformed.");
+    return map.fields || {};
+  }
+  function wireString(value) {
+    return value && Object.keys(value).length === 1 && typeof value.stringValue === "string" ? value.stringValue : null;
+  }
+  function wireBoolean(value) {
+    return value && Object.keys(value).length === 1 && typeof value.booleanValue === "boolean" ? value.booleanValue : null;
+  }
+  function wireOrder(value) {
+    if (!value || Object.keys(value).length !== 1)
+      return null;
+    const number = typeof value.integerValue === "string" && /^\d{1,7}$/.test(value.integerValue) ? Number(value.integerValue) : value.doubleValue;
+    return typeof number === "number" && Number.isSafeInteger(number) && number > 0 && number <= 1e6 ? number : null;
+  }
+  function validateAttachmentInventory(fields, folder) {
+    const originals = wireMap(fields.alkuperaiset);
+    const pages = wireMap(fields.kuvat);
+    if (Object.keys(originals).length > 1000 || Object.keys(pages).length > 1e4)
+      throw new Error("Existing attachment inventory exceeds supported bounds.");
+    for (const [key, value] of Object.entries(originals)) {
+      const original = wireMap(value);
+      if (Object.keys(original).some((name) => ![
+        "avain",
+        "kuvakansio",
+        "nimi",
+        "fileEnding",
+        "kasitelty",
+        "lukittu",
+        "jarjestys",
+        "poistettu",
+        "lahde"
+      ].includes(name)) || !/^[A-Za-z0-9_-]{1,160}$/.test(key) || wireString(original.avain) !== key || wireString(original.kuvakansio) !== folder || !wireString(original.nimi) || !wireString(original.fileEnding) || wireBoolean(original.kasitelty) === null || original.poistettu !== undefined && wireBoolean(original.poistettu) === null || original.jarjestys !== undefined && wireOrder(original.jarjestys) === null || original.lukittu !== undefined && wireOrder(original.lukittu) !== 1 || original.lahde !== undefined && wireString(original.lahde) === null)
+        throw new Error("Existing original metadata is malformed or unsupported.");
+    }
+    const active = [];
+    for (const [key, value] of Object.entries(pages)) {
+      const page = wireMap(value);
+      const original = wireString(page.alkuperaisenAvain);
+      const order = wireOrder(page.jarjestys);
+      const removed = wireBoolean(page.poistettu);
+      if (Object.keys(page).some((name) => ![
+        "avain",
+        "jarjestys",
+        "poistettu",
+        "type",
+        "alkuperaisenAvain",
+        "lukittu"
+      ].includes(name)) || !original || !Object.hasOwn(originals, original) || wireString(page.avain) !== key || !key.startsWith(`${original}_`) || !/^[1-9]\d*$/.test(key.slice(original.length + 1)) || !wireString(page.type) || order === null || removed === null || page.lukittu !== undefined && wireOrder(page.lukittu) !== 1)
+        throw new Error("Existing page metadata or original association is malformed.");
+      if (!removed) {
+        if (wireBoolean(wireMap(originals[original]).poistettu) === true)
+          throw new Error("Active page references a deleted original.");
+        active.push({ original, order });
+      }
+    }
+    return { originals, pages, active };
+  }
+  function buildReceiptCommit(intent, snapshot, ids, now = new Date) {
+    const company = snapshot.company;
+    const prefix = "projects/eu-lemonaid/databases/(default)/documents/";
+    const path = `kuitit/${company.customerId}/kuitit/${ids.receipt}`;
+    let fields;
+    const addition = encodeFields({
+      alkuperaiset: {
+        [ids.original]: {
+          avain: ids.original,
+          kuvakansio: ids.folder,
+          nimi: intent.file.fileName,
+          fileEnding: "pdf",
+          kasitelty: false
+        }
+      },
+      kuvat: Object.fromEntries(Array.from({ length: intent.file.pages }, (_, index) => {
+        const key = `${ids.original}_${index + 1}`;
+        return [
+          key,
+          {
+            avain: key,
+            jarjestys: index + 1,
+            poistettu: false,
+            type: "jpg",
+            alkuperaisenAvain: ids.original
+          }
+        ];
+      }))
+    });
+    if (intent.recordId) {
+      if (!snapshot.rawRecord?.updateTime || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/.test(snapshot.rawRecord.updateTime))
+        throw new Error("Attachment version precondition unavailable.");
+      if (wireString(snapshot.rawRecord.fields.avain) !== ids.receipt || wireString(snapshot.rawRecord.fields.kuvakansio) !== ids.folder || wireString(snapshot.rawRecord.fields.type) !== "tosite" || wireBoolean(snapshot.rawRecord.fields.poistettu) !== false)
+        throw new Error("Raw receipt identity, category or deletion state does not match the authorized target.");
+      const allowed = new Set([
+        "alvVahennysoikeus",
+        "avain",
+        "type",
+        "paivitetty",
+        "kayttajaUid",
+        "kuvat",
+        "lahde",
+        "maksutapa",
+        "pvm",
+        "localPvm",
+        "p",
+        "selite",
+        "summa",
+        "sum",
+        "tallennettuKannykassa",
+        "vastaanotettuPalvelimelle",
+        "poistettu",
+        "alkuperaiset",
+        "paivitykset",
+        "kuvakansio",
+        "haku"
+      ]);
+      if (Object.keys(snapshot.rawRecord.fields).some((key) => !allowed.has(key)))
+        throw new Error("Receipt fields require an unsupported save branch.");
+      const inventory = validateAttachmentInventory(snapshot.rawRecord.fields, ids.folder);
+      const activePages = inventory.active.sort((a, b) => a.original.localeCompare(b.original) || a.order - b.order);
+      if (activePages.some((page, index) => page.order !== index + 1 || page.original.localeCompare(ids.original) >= 0))
+        throw new Error("Existing page ordering cannot be preserved additively.");
+      fields = structuredClone(snapshot.rawRecord.fields);
+      for (const key of ["alkuperaiset", "kuvat"]) {
+        const old = key === "alkuperaiset" ? inventory.originals : inventory.pages;
+        const added = addition[key].mapValue.fields;
+        if (Object.keys(added).some((id) => (id in old)))
+          throw new Error("Attachment ID collision.");
+        if (key === "kuvat") {
+          const max = activePages.length;
+          for (const [index, page] of Object.values(added).entries())
+            page.mapValue.fields.jarjestys = { integerValue: String(max + index + 1) };
+        }
+        fields[key] = { mapValue: { fields: { ...old, ...added } } };
+      }
+    } else {
+      if (snapshot.timeZone !== Intl.DateTimeFormat().resolvedOptions().timeZone)
+        throw new Error("Purchase timezone changed; obtain a fresh preview.");
+      const [year, month, day] = intent.date.split("-").map(Number);
+      const date = new Date(year, month - 1, day);
+      const data = {
+        alvVahennysoikeus: snapshot.vatDefault ?? null,
+        avain: ids.receipt,
+        type: "tosite",
+        kuvakansio: ids.folder,
+        summa: minorUnits(intent.amount) / 100,
+        sum: minorUnits(intent.amount) / 100,
+        maksutapa: intent.paymentSource === "company" ? 1 : 2,
+        poistettu: false,
+        localPvm: { year, month, day },
+        p: Number(intent.date.slice(2).replaceAll("-", "")),
+        selite: intent.note || null,
+        paivitykset: {},
+        tallennettuKannykassa: now.toISOString()
+      };
+      fields = {
+        ...encodeFields(data),
+        ...addition,
+        haku: { mapValue: { fields: encodeFields(receiptIndex(data)) } }
+      };
+      fields.pvm = { timestampValue: date.toISOString() };
+      fields.tallennettuKannykassa = { timestampValue: now.toISOString() };
+      fields.vastaanotettuPalvelimelle = { timestampValue: now.toISOString() };
+    }
+    fields.kayttajaUid = { stringValue: company.userId };
+    fields.lahde = { stringValue: "web" };
+    fields.paivitetty = { timestampValue: now.toISOString() };
+    const historyFields = structuredClone(fields);
+    delete historyFields.haku;
+    const expected = { name: prefix + path, fields };
+    const history = {
+      name: `${prefix}${path}/historia/${ids.history}`,
+      fields: historyFields
+    };
+    const mapping = intent.recordId ? null : {
+      name: `${prefix}avaimet/${company.customerKey}/kuitit-realtimedb/${ids.folder}`,
+      fields: encodeFields({ firestoreKey: ids.receipt })
+    };
+    const receiptWrite = {
+      update: expected,
+      currentDocument: intent.recordId ? { updateTime: snapshot.rawRecord.updateTime } : { exists: false }
+    };
+    if (intent.recordId)
+      receiptWrite.updateMask = {
+        fieldPaths: [
+          "alkuperaiset",
+          "kuvat",
+          "kayttajaUid",
+          "lahde",
+          "paivitetty"
+        ]
+      };
+    const job = {
+      name: `${prefix}tyojono/${company.customerId}/kuitti_web_1_pilvi/${ids.history}`,
+      fields: {
+        created: { timestampValue: now.toISOString() },
+        tosite: { mapValue: { fields: historyFields } },
+        uri: { stringValue: path }
+      }
+    };
+    return {
+      writes: [
+        receiptWrite,
+        { update: history, currentDocument: { exists: false } },
+        ...mapping ? [{ update: mapping, currentDocument: { exists: false } }] : [],
+        { update: job, currentDocument: { exists: false } }
+      ],
+      expected,
+      history,
+      mapping
+    };
   }
 
   // src/extension/lemonaid-api.ts
@@ -367,6 +776,45 @@
   function assertPdf(bytes) {
     if (bytes.length < 5 || String.fromCharCode(...bytes.subarray(0, 5)) !== "%PDF-")
       throw new Error("Lemonaid download is not a PDF file.");
+  }
+  function assessBankStatementSnapshot(params, snapshot) {
+    const recordId = validateRecordId(params.recordId);
+    const statementMonth = asString(params.statementMonth);
+    const file = asRecord(params.file);
+    const fileName = asString(file?.fileName);
+    const record = snapshot.record;
+    const raw = snapshot.rawRecord;
+    if (!record || record.id !== recordId || !raw?.fields)
+      throw new Error("Exact bank statement target is missing.");
+    if (record.fields.type !== "tosite" || Number(record.fields.maksutapa) !== 47)
+      throw new Error("Target is not a supported bank statement.");
+    if (record.fields.poistettu !== false)
+      throw new Error("Deleted or malformed bank statements cannot be edited.");
+    if (record.fields.l || Boolean(record.fields.lukittu) || ["x", "m", "w", "b", "maksutiedot"].some((key) => record.fields[key] != null))
+      throw new Error("Locked bank statements cannot be edited.");
+    const date = localDateNumber(record.fields);
+    if (date === null || Math.floor(date / 100) !== Number(statementMonth.replace("-", "")))
+      throw new Error("Target bank statement month does not match --month.");
+    const folder = asString(record.fields.kuvakansio);
+    if (!/^[A-Za-z0-9_-]{1,160}$/.test(folder))
+      throw new Error("Target has no supported original storage folder.");
+    const inventory = validateAttachmentInventory(raw.fields, folder);
+    const activeOriginalIds = new Set(inventory.active.map((page) => page.original));
+    for (const value of Object.values(inventory.originals)) {
+      const original = decodeFirestoreValue(value);
+      if (original.nimi === fileName)
+        throw new Error(`Bank statement ${recordId} already has an attachment named ${fileName}.`);
+    }
+    return {
+      dryRun: true,
+      canonicalPath: asString(file?.canonicalPath),
+      fileName,
+      size: file?.size,
+      sha256: file?.sha256,
+      recordId,
+      statementMonth,
+      activeAttachmentCount: activeOriginalIds.size
+    };
   }
 
   class LemonaidApi {
@@ -686,6 +1134,21 @@
         queriedMonths,
         records: records.filter((record) => localDateNumber(record.fields) === fullDateNumber(date) && record.fields.poistettu !== true)
       };
+    }
+    async inspectBankStatementTarget(auth, params) {
+      const recordId = validateRecordId(params.recordId);
+      const statementMonth = asString(params.statementMonth);
+      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(statementMonth))
+        throw new Error("Statement month is invalid.");
+      const file = asRecord(params.file);
+      const fileName = asString(file?.fileName);
+      if (!/^[^/\\]{1,251}\.pdf$/i.test(fileName) || fileName.includes("\x00") || !Number.isSafeInteger(file?.size) || Number(file?.size) < 1 || !/^[a-f0-9]{64}$/.test(asString(file?.sha256)))
+        throw new Error("Statement file metadata is invalid.");
+      const snapshot = await this.receiptSaveSnapshot(auth, {
+        recordId,
+        date: null
+      });
+      return assessBankStatementSnapshot(params, snapshot);
     }
     async assertStatementNotDuplicate(auth, statementMonth, fileName) {
       const scope = await this.resolveScope(auth);
@@ -1230,412 +1693,6 @@
   }
   var lemonaidReportTypes = Object.freeze(Object.keys(lemonaidReportBackendTypes));
 
-  // src/extension/receipt-policy.ts
-  var receiptSideEffects = "Authorization permits PDF storage upload, receipt/history/mapping writes and a processing job. Uploaded originals can remain if save fails. No automatic upload/write retry or deletion is performed. Backend processing is not verified. Duplicate checking is not globally serializable.";
-  function minorUnits(value) {
-    if (typeof value !== "string" || !/^\d{1,6}(?:[.,]\d{1,2})?$/.test(value))
-      throw new Error("Amount must use a decimal point or comma and at most two decimals.");
-    const [whole = "", fraction = ""] = value.split(/[.,]/);
-    const minor = Number(whole) * 100 + Number(fraction.padEnd(2, "0"));
-    if (minor < 1 || minor > 99999999)
-      throw new Error("Amount must be between 0.01 and 999999.99.");
-    return minor;
-  }
-  function calendarDate(value) {
-    if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value) || new Date(`${value}T12:00:00Z`).toISOString().slice(0, 10) !== value)
-      throw new Error("A Gregorian YYYY-MM-DD date is required.");
-    return value;
-  }
-  function validateReceiptIntent(value, attachment) {
-    const intent = value;
-    const file = intent.file;
-    if (!file || !Number.isSafeInteger(file.pages) || file.pages < 1 || file.pages > 100 || typeof file.fileName !== "string" || !/^[^/\\]{1,251}\.pdf$/i.test(file.fileName) || file.fileName.includes("\x00") || !Number.isSafeInteger(file.size) || file.size < 5 || file.size > 25 * 1024 * 1024 || !/^[a-f0-9]{64}$/.test(file.sha256) || !/^[A-Za-z0-9+/]{22}==$/.test(file.md5))
-      throw new Error("Invalid PDF metadata.");
-    if (typeof intent.confirmed !== "boolean" || typeof intent.allowDuplicate !== "boolean" || typeof intent.allowExistingAttachments !== "boolean" || intent.confirmed !== (typeof intent.authorization === "string"))
-      throw new Error("Explicit preview authorization is required.");
-    if (attachment) {
-      if (!intent.recordId || !/^[A-Za-z0-9_-]{1,160}$/.test(intent.recordId) || intent.date !== null || intent.amount !== null || intent.paymentSource !== null || intent.note !== null || intent.allowDuplicate)
-        throw new Error("Attachment preparation cannot edit notes or accounting details.");
-    } else {
-      calendarDate(intent.date);
-      const today = new Date;
-      const boundary = (months) => {
-        const date = new Date(today.getFullYear(), today.getMonth() + months, 1);
-        const lastDay = new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate();
-        return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(Math.min(today.getDate(), lastDay)).padStart(2, "0")}`;
-      };
-      if (intent.date < boundary(-48) || intent.date > boundary(12))
-        throw new Error("Purchase date is outside the portal's rolling 48-month past / 12-month future window.");
-      minorUnits(intent.amount);
-      if (!["personal", "company"].includes(intent.paymentSource || "") || intent.recordId !== null || intent.allowExistingAttachments || intent.note !== null && (typeof intent.note !== "string" || intent.note.length > 4000))
-        throw new Error("Invalid purchase details.");
-    }
-    return intent;
-  }
-  function canonical(value) {
-    if (Array.isArray(value))
-      return `[${value.map(canonical).join(",")}]`;
-    if (value && typeof value === "object")
-      return `{${Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(",")}}`;
-    return JSON.stringify(value) ?? "null";
-  }
-  function intentBinding(intent) {
-    const {
-      confirmed: _confirmed,
-      authorization: _authorization,
-      ...details
-    } = intent;
-    return canonical(details);
-  }
-  function assessReceipt(intent, snapshot) {
-    const blockers = [];
-    const duplicates = [];
-    if (intent.recordId) {
-      const record = snapshot.record;
-      if (!record || record.id !== intent.recordId)
-        throw new Error("Exact attachment target is missing.");
-      if (snapshot.category !== "purchase" || record.fields.type !== "tosite")
-        throw new Error("Only plain purchase receipts support additive save. Invoice, payment and other categories are unsupported.");
-      if (["x", "m", "w", "b", "maksutiedot"].some((key) => record.fields[key] != null))
-        throw new Error("Receipt requires a workflow transition, not an additive attachment save.");
-      if (record.fields.poistettu === true || record.fields.l || record.fields.lukittu === true)
-        throw new Error("Deleted or locked receipts cannot receive attachments.");
-      if (typeof record.fields.kuvakansio !== "string" || !/^[A-Za-z0-9_-]+$/.test(record.fields.kuvakansio))
-        throw new Error("Target has no supported original storage folder.");
-      if (Object.keys(record.fields.alkuperaiset || {}).length && !intent.allowExistingAttachments)
-        blockers.push("Existing originals require --allow-existing-attachments and a new preview.");
-    } else {
-      if (snapshot.complete !== true || snapshot.queriedMonths !== 1 || !Array.isArray(snapshot.records))
-        throw new Error("Duplicate search is incomplete; overrides cannot bypass it.");
-      for (const record of snapshot.records) {
-        const amount = record.fields.sum ?? record.fields.summa;
-        if (typeof amount !== "number" || !Number.isFinite(amount))
-          throw new Error("Duplicate search contains an unusable amount; refusing preparation.");
-        if (Math.abs(amount * 100 - Math.round(amount * 100)) > 0.000001)
-          throw new Error("Duplicate search contains an imprecise amount; refusing preparation.");
-        if (Math.abs(Math.round(amount * 100)) === minorUnits(intent.amount))
-          duplicates.push(record);
-      }
-      if (duplicates.length && !intent.allowDuplicate)
-        blockers.push("Same-date, same-amount receipts require --allow-duplicate and a new preview.");
-    }
-    return { blockers, duplicates };
-  }
-
-  class ReceiptAuthorizations {
-    preview = null;
-    issue(intent, snapshot, tabId, now = Date.now()) {
-      const token = crypto.randomUUID();
-      this.preview = {
-        token,
-        binding: intentBinding(intent),
-        snapshot: canonical(snapshot),
-        tabId,
-        expires: now + 600000
-      };
-      return token;
-    }
-    consume(intent, snapshot, tabId, now = Date.now()) {
-      const preview = this.preview;
-      this.preview = null;
-      if (!preview || !intent.confirmed || preview.token !== intent.authorization || now >= preview.expires || preview.tabId !== tabId || preview.binding !== intentBinding(intent) || preview.snapshot !== canonical(snapshot))
-        throw new Error("Preview expired or file, company, tab, target, details, or duplicate inventory changed. Obtain a new preview; no upload attempted.");
-    }
-    clear() {
-      this.preview = null;
-    }
-  }
-
-  // src/extension/receipt-record.ts
-  function receiptIndex(fields) {
-    const date = fields.localPvm;
-    const saved = new Date(fields.tallennettuKannykassa);
-    const days = (y, m, d) => Math.round((Date.UTC(y, m - 1, d) - Date.UTC(2017, 9, 23)) / 86400000);
-    const text = Array.from(typeof fields.selite === "string" ? fields.selite.trim() : "").slice(0, 250).join().trim();
-    const values = {
-      a: days(date.year, date.month, date.day),
-      b: Array.from(text.toLowerCase().replace(/\s+/g, "")).slice(0, 30).join(""),
-      c: fields.summa,
-      d: fields.alvVahennysoikeus,
-      e: fields.maksutapa,
-      f: days(saved.getFullYear(), saved.getMonth() + 1, saved.getDate())
-    };
-    const month = `${String(date.year).slice(2)}p${date.month - 1}`;
-    const method = `m${Number(fields.maksutapa)}`;
-    const removed = fields.poistettu ? "r0" : "r1";
-    const scopes = [
-      "",
-      month,
-      method,
-      removed,
-      method + month,
-      removed + month,
-      removed + method,
-      removed + method + month
-    ];
-    const output = {};
-    const add = (suffix) => {
-      for (const [key, value] of Object.entries(values))
-        for (const scope of scopes)
-          output[key + scope + suffix] = value;
-    };
-    const index = (input, level) => {
-      add("");
-      const clean = input.replace(/[\u2000-\u206F\u2E00-\u2E7F\\'!"#$%&()*+,\-./:;<=>?@[\]^_`{|}~]/g, " ");
-      for (const word of clean.replace(/\s+/g, " ").toLowerCase().split(" ")) {
-        let prefix2 = "";
-        for (const char of word) {
-          prefix2 += char;
-          if (prefix2.length > level)
-            add(prefix2);
-        }
-      }
-      let prefix = "";
-      for (const char of clean.replace(/\s+/g, "").toLowerCase().substring(0, 30)) {
-        prefix += char;
-        if (prefix.length > level)
-          add(prefix);
-      }
-    };
-    index(text, 2);
-    index(`s${Math.abs(Number(fields.sum)).toFixed(2).replace(".", "_d_")}`, 1);
-    return output;
-  }
-  function encodeFields(fields) {
-    const encode = (value) => {
-      if (value === null)
-        return { nullValue: null };
-      if (typeof value === "string")
-        return { stringValue: value };
-      if (typeof value === "boolean")
-        return { booleanValue: value };
-      if (typeof value === "number" && Number.isFinite(value))
-        return Number.isInteger(value) ? { integerValue: String(value) } : { doubleValue: value };
-      if (Array.isArray(value))
-        return { arrayValue: { values: value.map(encode) } };
-      if (value && typeof value === "object")
-        return { mapValue: { fields: encodeFields(value) } };
-      throw new Error("Unsupported receipt field encoding.");
-    };
-    return Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, encode(value)]));
-  }
-  function wireMap(value) {
-    if (!value || Object.keys(value).length !== 1 || !value.mapValue || typeof value.mapValue !== "object" || Array.isArray(value.mapValue))
-      throw new Error("Existing attachment inventory is not a Firestore map.");
-    const map = value.mapValue;
-    if (Object.keys(map).some((key) => key !== "fields") || map.fields !== undefined && (!map.fields || typeof map.fields !== "object" || Array.isArray(map.fields)))
-      throw new Error("Existing attachment map is malformed.");
-    return map.fields || {};
-  }
-  function wireString(value) {
-    return value && Object.keys(value).length === 1 && typeof value.stringValue === "string" ? value.stringValue : null;
-  }
-  function wireBoolean(value) {
-    return value && Object.keys(value).length === 1 && typeof value.booleanValue === "boolean" ? value.booleanValue : null;
-  }
-  function wireOrder(value) {
-    if (!value || Object.keys(value).length !== 1)
-      return null;
-    const number = typeof value.integerValue === "string" && /^\d{1,7}$/.test(value.integerValue) ? Number(value.integerValue) : value.doubleValue;
-    return typeof number === "number" && Number.isSafeInteger(number) && number > 0 && number <= 1e6 ? number : null;
-  }
-  function validateAttachmentInventory(fields, folder) {
-    const originals = wireMap(fields.alkuperaiset);
-    const pages = wireMap(fields.kuvat);
-    if (Object.keys(originals).length > 1000 || Object.keys(pages).length > 1e4)
-      throw new Error("Existing attachment inventory exceeds supported bounds.");
-    for (const [key, value] of Object.entries(originals)) {
-      const original = wireMap(value);
-      if (Object.keys(original).some((name) => ![
-        "avain",
-        "kuvakansio",
-        "nimi",
-        "fileEnding",
-        "kasitelty",
-        "lukittu",
-        "jarjestys",
-        "poistettu",
-        "lahde"
-      ].includes(name)) || !/^[A-Za-z0-9_-]{1,160}$/.test(key) || wireString(original.avain) !== key || wireString(original.kuvakansio) !== folder || !wireString(original.nimi) || !wireString(original.fileEnding) || wireBoolean(original.kasitelty) === null || original.poistettu !== undefined && wireBoolean(original.poistettu) === null || original.jarjestys !== undefined && wireOrder(original.jarjestys) === null || original.lukittu !== undefined && wireOrder(original.lukittu) !== 1 || original.lahde !== undefined && wireString(original.lahde) === null)
-        throw new Error("Existing original metadata is malformed or unsupported.");
-    }
-    const active = [];
-    for (const [key, value] of Object.entries(pages)) {
-      const page = wireMap(value);
-      const original = wireString(page.alkuperaisenAvain);
-      const order = wireOrder(page.jarjestys);
-      const removed = wireBoolean(page.poistettu);
-      if (Object.keys(page).some((name) => ![
-        "avain",
-        "jarjestys",
-        "poistettu",
-        "type",
-        "alkuperaisenAvain",
-        "lukittu"
-      ].includes(name)) || !original || !Object.hasOwn(originals, original) || wireString(page.avain) !== key || !key.startsWith(`${original}_`) || !/^[1-9]\d*$/.test(key.slice(original.length + 1)) || !wireString(page.type) || order === null || removed === null || page.lukittu !== undefined && wireOrder(page.lukittu) !== 1)
-        throw new Error("Existing page metadata or original association is malformed.");
-      if (!removed) {
-        if (wireBoolean(wireMap(originals[original]).poistettu) === true)
-          throw new Error("Active page references a deleted original.");
-        active.push({ original, order });
-      }
-    }
-    return { originals, pages, active };
-  }
-  function buildReceiptCommit(intent, snapshot, ids, now = new Date) {
-    const company = snapshot.company;
-    const prefix = "projects/eu-lemonaid/databases/(default)/documents/";
-    const path = `kuitit/${company.customerId}/kuitit/${ids.receipt}`;
-    let fields;
-    const addition = encodeFields({
-      alkuperaiset: {
-        [ids.original]: {
-          avain: ids.original,
-          kuvakansio: ids.folder,
-          nimi: intent.file.fileName,
-          fileEnding: "pdf",
-          kasitelty: false
-        }
-      },
-      kuvat: Object.fromEntries(Array.from({ length: intent.file.pages }, (_, index) => {
-        const key = `${ids.original}_${index + 1}`;
-        return [
-          key,
-          {
-            avain: key,
-            jarjestys: index + 1,
-            poistettu: false,
-            type: "jpg",
-            alkuperaisenAvain: ids.original
-          }
-        ];
-      }))
-    });
-    if (intent.recordId) {
-      if (!snapshot.rawRecord?.updateTime || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/.test(snapshot.rawRecord.updateTime))
-        throw new Error("Attachment version precondition unavailable.");
-      if (wireString(snapshot.rawRecord.fields.avain) !== ids.receipt || wireString(snapshot.rawRecord.fields.kuvakansio) !== ids.folder || wireString(snapshot.rawRecord.fields.type) !== "tosite" || wireBoolean(snapshot.rawRecord.fields.poistettu) !== false)
-        throw new Error("Raw receipt identity, category or deletion state does not match the authorized target.");
-      const allowed = new Set([
-        "alvVahennysoikeus",
-        "avain",
-        "type",
-        "paivitetty",
-        "kayttajaUid",
-        "kuvat",
-        "lahde",
-        "maksutapa",
-        "pvm",
-        "localPvm",
-        "p",
-        "selite",
-        "summa",
-        "sum",
-        "tallennettuKannykassa",
-        "vastaanotettuPalvelimelle",
-        "poistettu",
-        "alkuperaiset",
-        "paivitykset",
-        "kuvakansio",
-        "haku"
-      ]);
-      if (Object.keys(snapshot.rawRecord.fields).some((key) => !allowed.has(key)))
-        throw new Error("Receipt fields require an unsupported save branch.");
-      const inventory = validateAttachmentInventory(snapshot.rawRecord.fields, ids.folder);
-      const activePages = inventory.active.sort((a, b) => a.original.localeCompare(b.original) || a.order - b.order);
-      if (activePages.some((page, index) => page.order !== index + 1 || page.original.localeCompare(ids.original) >= 0))
-        throw new Error("Existing page ordering cannot be preserved additively.");
-      fields = structuredClone(snapshot.rawRecord.fields);
-      for (const key of ["alkuperaiset", "kuvat"]) {
-        const old = key === "alkuperaiset" ? inventory.originals : inventory.pages;
-        const added = addition[key].mapValue.fields;
-        if (Object.keys(added).some((id) => (id in old)))
-          throw new Error("Attachment ID collision.");
-        if (key === "kuvat") {
-          const max = activePages.length;
-          for (const [index, page] of Object.values(added).entries())
-            page.mapValue.fields.jarjestys = { integerValue: String(max + index + 1) };
-        }
-        fields[key] = { mapValue: { fields: { ...old, ...added } } };
-      }
-    } else {
-      if (snapshot.timeZone !== Intl.DateTimeFormat().resolvedOptions().timeZone)
-        throw new Error("Purchase timezone changed; obtain a fresh preview.");
-      const [year, month, day] = intent.date.split("-").map(Number);
-      const date = new Date(year, month - 1, day);
-      const data = {
-        alvVahennysoikeus: snapshot.vatDefault ?? null,
-        avain: ids.receipt,
-        type: "tosite",
-        kuvakansio: ids.folder,
-        summa: minorUnits(intent.amount) / 100,
-        sum: minorUnits(intent.amount) / 100,
-        maksutapa: intent.paymentSource === "company" ? 1 : 2,
-        poistettu: false,
-        localPvm: { year, month, day },
-        p: Number(intent.date.slice(2).replaceAll("-", "")),
-        selite: intent.note || null,
-        paivitykset: {},
-        tallennettuKannykassa: now.toISOString()
-      };
-      fields = {
-        ...encodeFields(data),
-        ...addition,
-        haku: { mapValue: { fields: encodeFields(receiptIndex(data)) } }
-      };
-      fields.pvm = { timestampValue: date.toISOString() };
-      fields.tallennettuKannykassa = { timestampValue: now.toISOString() };
-      fields.vastaanotettuPalvelimelle = { timestampValue: now.toISOString() };
-    }
-    fields.kayttajaUid = { stringValue: company.userId };
-    fields.lahde = { stringValue: "web" };
-    fields.paivitetty = { timestampValue: now.toISOString() };
-    const historyFields = structuredClone(fields);
-    delete historyFields.haku;
-    const expected = { name: prefix + path, fields };
-    const history = {
-      name: `${prefix}${path}/historia/${ids.history}`,
-      fields: historyFields
-    };
-    const mapping = intent.recordId ? null : {
-      name: `${prefix}avaimet/${company.customerKey}/kuitit-realtimedb/${ids.folder}`,
-      fields: encodeFields({ firestoreKey: ids.receipt })
-    };
-    const receiptWrite = {
-      update: expected,
-      currentDocument: intent.recordId ? { updateTime: snapshot.rawRecord.updateTime } : { exists: false }
-    };
-    if (intent.recordId)
-      receiptWrite.updateMask = {
-        fieldPaths: [
-          "alkuperaiset",
-          "kuvat",
-          "kayttajaUid",
-          "lahde",
-          "paivitetty"
-        ]
-      };
-    const job = {
-      name: `${prefix}tyojono/${company.customerId}/kuitti_web_1_pilvi/${ids.history}`,
-      fields: {
-        created: { timestampValue: now.toISOString() },
-        tosite: { mapValue: { fields: historyFields } },
-        uri: { stringValue: path }
-      }
-    };
-    return {
-      writes: [
-        receiptWrite,
-        { update: history, currentDocument: { exists: false } },
-        ...mapping ? [{ update: mapping, currentDocument: { exists: false } }] : [],
-        { update: job, currentDocument: { exists: false } }
-      ],
-      expected,
-      history,
-      mapping
-    };
-  }
-
   // src/extension/receipt-transport.ts
   class ReceiptHttpError extends Error {
     status;
@@ -1811,7 +1868,8 @@ Content-Type: application/pdf\r
       const details = binding.intent;
       if (!details || canonical(binding.ids) !== canonical(journal.ids) || canonical(binding.company) !== canonical(journal.company))
         return fail();
-      const intent = validateReceiptIntent({ ...details, confirmed: false, authorization: null }, details.recordId !== null);
+      const bankStatement = typeof details.statementMonth === "string";
+      const intent = validateReceiptIntent({ ...details, confirmed: false, authorization: null }, details.recordId !== null, bankStatement);
       if (canonical({
         intent: JSON.parse(intentBinding(intent)),
         ids: journal.ids,
@@ -2042,17 +2100,27 @@ Content-Type: application/pdf\r
           throw new Error("Receipt journal cleanup failed; save verification cannot be reported complete.");
         }
       };
-      const attachment = action === "receipts.attach";
+      const bankStatement = action.startsWith("bank-statements.append");
+      const attachment = action === "receipts.attach" || bankStatement;
       const check = () => {
         if (signal.aborted || Date.now() >= deadline || !config || config !== this.session.optionalConfig)
           throw new Error("Receipt operation lifetime ended.");
-        this.session.requireCapabilities("receipts.read", attachment ? "receipts.attachments.write" : "receipts.write");
+        if (bankStatement) {
+          this.session.requireCapabilities("bank-statements.write");
+        } else {
+          this.session.requireCapabilities("receipts.read", attachment ? "receipts.attachments.write" : "receipts.write");
+        }
       };
       try {
-        if (!["receipts.create", "receipts.attach"].includes(action))
+        if (![
+          "receipts.create",
+          "receipts.attach",
+          "bank-statements.append.preview",
+          "bank-statements.append"
+        ].includes(action))
           throw new Error("Unsupported receipt action.");
         check();
-        const intent = validateReceiptIntent(params, attachment);
+        const intent = validateReceiptIntent(params, attachment, bankStatement);
         const tabId = this.tabs.receiptTab();
         const pin = (await chrome.scripting.executeScript({
           target: { tabId },
@@ -2068,6 +2136,8 @@ Content-Type: application/pdf\r
           try {
             auth2 = await this.tabs.requestAuth(tabId, pin.documentId);
             snapshot2 = await this.api.receiptSaveSnapshot(auth2, intent);
+            if (bankStatement)
+              assessBankStatementSnapshot(params, snapshot2);
           } catch {
             throw new Error("Pinned receipt company, target or complete duplicate inventory could not be verified. Overrides cannot bypass this refusal.");
           }
@@ -2096,13 +2166,13 @@ Content-Type: application/pdf\r
           }
           return this.result(previous, previous.receiptCommitted, "Unresolved previous operation blocks new uploads. Inspect the exact IDs manually; do not repeat the write.");
         }
-        const assessment = assessReceipt(intent, snapshot);
+        const assessment = assessReceipt(intent, snapshot, bankStatement);
         const ids = this.ids(intent.recordId, snapshot);
         const plan = buildReceiptCommit(intent, snapshot, ids);
         if (!intent.confirmed)
           return {
             dryRun: true,
-            saved: false,
+            ...bankStatement ? {} : { saved: false },
             originalUploaded: false,
             file: intent.file,
             company: snapshot.company,
@@ -2118,11 +2188,14 @@ Content-Type: application/pdf\r
             duplicateSearchComplete: attachment ? null : true,
             duplicates: assessment.duplicates,
             blockers: assessment.blockers,
-            authorization: assessment.blockers.length ? null : this.authorizations.issue(intent, snapshot, tabId),
+            authorization: bankStatement ? null : assessment.blockers.length ? null : this.authorizations.issue(intent, snapshot, tabId),
+            statementMonth: bankStatement ? intent.statementMonth : undefined,
+            activeAttachmentCount: bankStatement ? new Set((snapshot.record?.fields.kuvat, Object.values(snapshot.record.fields.kuvat).filter((page) => page.poistettu === false).map((page) => page.alkuperaisenAvain))).size : undefined,
             sideEffects: receiptSideEffects,
-            next: "Review the local PDF and exact details, then repeat unchanged with --yes --authorization TOKEN to upload AND save."
+            next: bankStatement ? "Review the exact target and PDF, then repeat unchanged with --yes to upload and save." : "Review the local PDF and exact details, then repeat unchanged with --yes --authorization TOKEN to upload AND save."
           };
-        this.authorizations.consume(intent, snapshot, tabId);
+        if (!bankStatement)
+          this.authorizations.consume(intent, snapshot, tabId);
         if (assessment.blockers.length)
           throw new Error(assessment.blockers.join(" "));
         if (!bytes || bytes.length !== intent.file.size)
@@ -2621,7 +2694,11 @@ Content-Type: application/pdf\r
         try {
           if (this.receipts.busy || this.statementTransfers.hasActiveTransfer() || this.receiptTransfers.hasActiveTransfer())
             throw new Error("Another PDF preparation is unresolved.");
-          if (!["receipts.create", "receipts.attach"].includes(message.action || ""))
+          if (![
+            "receipts.create",
+            "receipts.attach",
+            "bank-statements.append"
+          ].includes(message.action || ""))
             throw new Error("Unsupported receipt transfer action.");
           this.session.requireCapabilities(...requiredCapabilities(message.action));
           this.receiptTransfers.start({
@@ -2686,7 +2763,7 @@ Content-Type: application/pdf\r
         return;
       }
       if (message.type === messageType.command) {
-        if (message.action === "receipts.create" || message.action === "receipts.attach") {
+        if (message.action === "receipts.create" || message.action === "receipts.attach" || message.action === "bank-statements.append.preview") {
           if (this.statementTransfers.hasActiveTransfer() || this.receiptTransfers.hasActiveTransfer()) {
             this.postResult(id, false, "Another PDF preparation is unresolved.");
             return;

@@ -1,5 +1,6 @@
 import type { Auth, StaticBridgeConfig } from "./background-types.js";
 import { BridgeSession } from "./session.js";
+import { validateAttachmentInventory } from "./receipt-record.js";
 
 type FirestoreValue = Record<string, unknown>;
 
@@ -454,6 +455,68 @@ function assertPdf(bytes: Uint8Array): void {
     String.fromCharCode(...bytes.subarray(0, 5)) !== "%PDF-"
   )
     throw new Error("Lemonaid download is not a PDF file.");
+}
+
+export function assessBankStatementSnapshot(
+  params: Record<string, unknown>,
+  snapshot: {
+    record?: unknown;
+    rawRecord?: unknown;
+  },
+): Record<string, unknown> {
+  const recordId = validateRecordId(params.recordId);
+  const statementMonth = asString(params.statementMonth);
+  const file = asRecord(params.file);
+  const fileName = asString(file?.fileName);
+  const record = snapshot.record as ReturnType<typeof decodeDocument>;
+  const raw = snapshot.rawRecord as FirestoreDocument;
+  if (!record || record.id !== recordId || !raw?.fields)
+    throw new Error("Exact bank statement target is missing.");
+  if (record.fields.type !== "tosite" || Number(record.fields.maksutapa) !== 47)
+    throw new Error("Target is not a supported bank statement.");
+  if (record.fields.poistettu !== false)
+    throw new Error("Deleted or malformed bank statements cannot be edited.");
+  if (
+    record.fields.l ||
+    Boolean(record.fields.lukittu) ||
+    ["x", "m", "w", "b", "maksutiedot"].some(
+      (key) => record.fields[key] != null,
+    )
+  )
+    throw new Error("Locked bank statements cannot be edited.");
+  const date = localDateNumber(record.fields);
+  if (
+    date === null ||
+    Math.floor(date / 100) !== Number(statementMonth.replace("-", ""))
+  )
+    throw new Error("Target bank statement month does not match --month.");
+  const folder = asString(record.fields.kuvakansio);
+  if (!/^[A-Za-z0-9_-]{1,160}$/.test(folder))
+    throw new Error("Target has no supported original storage folder.");
+  const inventory = validateAttachmentInventory(
+    raw.fields as Record<string, Record<string, unknown>>,
+    folder,
+  );
+  const activeOriginalIds = new Set(
+    inventory.active.map((page) => page.original),
+  );
+  for (const value of Object.values(inventory.originals)) {
+    const original = decodeFirestoreValue(value) as Record<string, unknown>;
+    if (original.nimi === fileName)
+      throw new Error(
+        `Bank statement ${recordId} already has an attachment named ${fileName}.`,
+      );
+  }
+  return {
+    dryRun: true,
+    canonicalPath: asString(file?.canonicalPath),
+    fileName,
+    size: file?.size,
+    sha256: file?.sha256,
+    recordId,
+    statementMonth,
+    activeAttachmentCount: activeOriginalIds.size,
+  };
 }
 
 export class LemonaidApi {
@@ -985,6 +1048,31 @@ export class LemonaidApi {
           record.fields.poistettu !== true,
       ),
     };
+  }
+
+  async inspectBankStatementTarget(
+    auth: Auth,
+    params: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const recordId = validateRecordId(params.recordId);
+    const statementMonth = asString(params.statementMonth);
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(statementMonth))
+      throw new Error("Statement month is invalid.");
+    const file = asRecord(params.file);
+    const fileName = asString(file?.fileName);
+    if (
+      !/^[^/\\]{1,251}\.pdf$/i.test(fileName) ||
+      fileName.includes("\0") ||
+      !Number.isSafeInteger(file?.size) ||
+      Number(file?.size) < 1 ||
+      !/^[a-f0-9]{64}$/.test(asString(file?.sha256))
+    )
+      throw new Error("Statement file metadata is invalid.");
+    const snapshot = await this.receiptSaveSnapshot(auth, {
+      recordId,
+      date: null,
+    });
+    return assessBankStatementSnapshot(params, snapshot);
   }
 
   async assertStatementNotDuplicate(

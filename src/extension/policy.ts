@@ -20,6 +20,8 @@ export const actionCapabilities = {
   "payroll.record.get": ["payroll.read"],
   "payroll.file.download": ["payroll.read", "files.download"],
   "bank-statements.prepare": ["bank-statements.write"],
+  "bank-statements.append.preview": ["bank-statements.write"],
+  "bank-statements.append": ["bank-statements.write"],
 } as const satisfies Record<string, readonly string[]>;
 
 export type BridgeAction = keyof typeof actionCapabilities;
