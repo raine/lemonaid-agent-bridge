@@ -3,7 +3,7 @@ title: Changelog
 description: Release notes for Lemonaid Agent Bridge.
 ---
 
-## Unreleased
+## v0.1.4 (2026-09-13)
 
 - Preview or directly append and save a PDF on an existing bank statement by
   stable record ID while preserving its current attachments and accounting data.
