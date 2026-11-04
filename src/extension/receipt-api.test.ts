@@ -155,7 +155,10 @@ describe("read-only receipt preview evidence", () => {
     ).rejects.toThrow("does not match");
   });
   test("reads only the exact target for an attachment and preserves original document fields", async () => {
-    const h = harness([document("receipt-1")]);
+    const record = document("receipt-1");
+    record.name =
+      "projects/eu-lemonaid/databases/(default)/documents/customers/key-1/tositteet/receipt-1";
+    const h = harness([record]);
     const result = await h.api.receiptSaveSnapshot(auth, {
       date: null,
       recordId: "receipt-1",
@@ -168,7 +171,7 @@ describe("read-only receipt preview evidence", () => {
     );
     expect(h.calls.every((call) => call.method === "GET")).toBe(true);
     expect(h.calls.at(-1)?.url).toEndWith(
-      "/kuitit/customer-1/kuitit/receipt-1",
+      "/customers/key-1/tositteet/receipt-1",
     );
   });
 });
@@ -178,6 +181,8 @@ describe("bank statement append inspection", () => {
     const value: ReturnType<typeof document> & {
       fields: Record<string, unknown>;
     } = document("statement-1", "customer-1", 260701);
+    value.name =
+      "projects/eu-lemonaid/databases/(default)/documents/customers/key-1/tositteet/statement-1";
     value.fields = {
       ...value.fields,
       avain: { stringValue: "statement-1" },
@@ -246,6 +251,67 @@ describe("bank statement append inspection", () => {
       activeAttachmentCount: 1,
     });
     expect(h.calls.every((call) => call.method === "GET")).toBe(true);
+  });
+
+  test("lists receipts and checks statement duplicates in the customer-key collection", async () => {
+    const h = harness([bankDocument()]);
+    const listing = await h.api.listReceipts(auth, {
+      from: "2026-07-01",
+      to: "2026-07-31",
+      category: "bank",
+      maxResults: 2,
+    });
+    expect(listing.count).toBe(1);
+    await expect(
+      h.api.assertStatementNotDuplicate(auth, "2026-07", "existing.pdf"),
+    ).rejects.toThrow("already contains");
+    await expect(
+      h.api.assertStatementNotDuplicate(auth, "2026-07", "new.pdf"),
+    ).resolves.toBeDefined();
+    const queries = h.calls.filter((call) => call.url.endsWith(":runQuery"));
+    expect(queries).toHaveLength(3);
+    for (const query of queries) {
+      expect(query.url).toEndWith("/customers/key-1:runQuery");
+      expect(JSON.parse(query.body)).toEqual({
+        structuredQuery: {
+          from: [{ collectionId: "tositteet" }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: "haku.ar126p6" },
+              op: "GREATER_THAN",
+              value: { integerValue: "-9999" },
+            },
+          },
+          orderBy: [
+            { field: { fieldPath: "haku.ar126p6" }, direction: "DESCENDING" },
+          ],
+          limit: 3,
+        },
+      });
+    }
+  });
+
+  test("reads the receipt and history from the same customer-key collection", async () => {
+    const h = harness([bankDocument()]);
+    const receipt = await h.api.receipt(auth, { recordId: "statement-1" });
+    expect((receipt.record as { id: string }).id).toBe("statement-1");
+    expect(h.calls.at(-2)?.url).toEndWith(
+      "/customers/key-1/tositteet/statement-1",
+    );
+    expect(h.calls.at(-1)?.url).toEndWith(
+      "/customers/key-1/tositteet/statement-1:runQuery",
+    );
+    expect(JSON.parse(h.calls.at(-1)!.body).structuredQuery.from).toEqual([
+      { collectionId: "historia" },
+    ]);
+  });
+
+  test("rejects a bank statement response outside the exact target", async () => {
+    const record = bankDocument();
+    record.name = record.name.replace("key-1", "other-key");
+    await expect(
+      harness([record]).api.inspectBankStatementTarget(auth, params()),
+    ).rejects.toThrow("exact company and target");
   });
 
   test("rejects duplicate names, month/category/deletion/lock and malformed inventory", async () => {

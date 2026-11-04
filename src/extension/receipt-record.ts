@@ -253,6 +253,10 @@ export function buildReceiptCommit(
   const company = snapshot.company;
   const prefix = "projects/eu-lemonaid/databases/(default)/documents/";
   const path = `kuitit/${company.customerId}/kuitit/${ids.receipt}`;
+  if (snapshot.rawRecord && snapshot.rawRecord.name !== `${prefix}${path}`)
+    throw new Error(
+      "Receipt storage path is not supported by the save contract. No upload is permitted; use Lemonaid directly.",
+    );
   let fields: Record<string, WireValue>;
   const addition = encodeFields({
     alkuperaiset: {

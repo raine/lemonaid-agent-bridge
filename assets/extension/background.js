@@ -332,6 +332,8 @@
     const company = snapshot.company;
     const prefix = "projects/eu-lemonaid/databases/(default)/documents/";
     const path = `kuitit/${company.customerId}/kuitit/${ids.receipt}`;
+    if (snapshot.rawRecord && snapshot.rawRecord.name !== `${prefix}${path}`)
+      throw new Error("Receipt storage path is not supported by the save contract. No upload is permitted; use Lemonaid directly.");
     let fields;
     const addition = encodeFields({
       alkuperaiset: {
@@ -868,7 +870,7 @@
       if (!receiptCategories.has(category))
         throw new Error("Unsupported receipt category.");
       const queryLimit = Math.min(this.staticConfig.maxResults, Math.max(maxResults + 1, maxResults * 4));
-      const { documents, queriedMonths, queryWasFull } = await this.runMonthlyIndexQueries(auth, `kuitit/${scope.customerId}`, "kuitit", from, to, queryLimit, (month) => `haku.ar1${month.suffix}`);
+      const { documents, queriedMonths, queryWasFull } = await this.runMonthlyIndexQueries(auth, `customers/${scope.customerKey}`, "tositteet", from, to, queryLimit, (month) => `haku.ar1${month.suffix}`);
       const fromNumber = fullDateNumber(from);
       const toNumber = fullDateNumber(to);
       const decoded = documents.map(decodeDocument).map((document2) => ({
@@ -894,8 +896,8 @@
     async receipt(auth, params) {
       const scope = await this.resolveScope(auth);
       const recordId = validateRecordId(params.recordId);
-      const document2 = decodeDocument(await this.getDocument(auth, `kuitit/${scope.customerId}/kuitit/${recordId}`));
-      const history = await this.runCollectionQuery(auth, `kuitit/${scope.customerId}/kuitit/${recordId}`, "historia", this.staticConfig.maxResults);
+      const document2 = decodeDocument(await this.getDocument(auth, `customers/${scope.customerKey}/tositteet/${recordId}`));
+      const history = await this.runCollectionQuery(auth, `customers/${scope.customerKey}/tositteet/${recordId}`, "historia", this.staticConfig.maxResults);
       return {
         businessId: this.session.config.businessId,
         category: categoryForReceipt(document2.fields),
@@ -906,7 +908,7 @@
     async receiptPdf(auth, params) {
       const scope = await this.resolveScope(auth);
       const recordId = validateRecordId(params.recordId);
-      const document2 = decodeDocument(await this.getDocument(auth, `kuitit/${scope.customerId}/kuitit/${recordId}`));
+      const document2 = decodeDocument(await this.getDocument(auth, `customers/${scope.customerKey}/tositteet/${recordId}`));
       const sourcePath = `/api/1/kuitit/lataa/pdf/${recordId}`;
       const download = await this.requestBytes(`${this.staticConfig.functionsOrigin}/kuittiLataaPdf?a=${encodeURIComponent(sourcePath)}`, auth);
       try {
@@ -1086,7 +1088,7 @@
       };
       if (params.recordId) {
         const id = validateRecordId(params.recordId);
-        const path = `kuitit/${scope.customerId}/kuitit/${id}`;
+        const path = `customers/${scope.customerKey}/tositteet/${id}`;
         const document2 = await this.getDocument(auth, path);
         if (document2.name !== `projects/${this.staticConfig.firebaseProjectId}/databases/(default)/documents/${path}`)
           throw new Error("Receipt response does not identify the exact company and target.");
@@ -1153,7 +1155,7 @@
     async assertStatementNotDuplicate(auth, statementMonth, fileName) {
       const scope = await this.resolveScope(auth);
       const [from, to] = monthBounds(statementMonth);
-      const { documents } = await this.runMonthlyIndexQueries(auth, `kuitit/${scope.customerId}`, "kuitit", from, to, this.staticConfig.maxResults, (month) => `haku.ar1${month.suffix}`);
+      const { documents } = await this.runMonthlyIndexQueries(auth, `customers/${scope.customerKey}`, "tositteet", from, to, this.staticConfig.maxResults, (month) => `haku.ar1${month.suffix}`);
       const bankStatements = documents.map(decodeDocument).filter((document2) => categoryForReceipt(document2.fields) === "bank");
       const duplicate = bankStatements.find((document2) => containsFileName(document2.fields.alkuperaiset, fileName));
       if (duplicate)
@@ -2136,11 +2138,11 @@ Content-Type: application/pdf\r
           try {
             auth2 = await this.tabs.requestAuth(tabId, pin.documentId);
             snapshot2 = await this.api.receiptSaveSnapshot(auth2, intent);
-            if (bankStatement)
-              assessBankStatementSnapshot(params, snapshot2);
           } catch {
             throw new Error("Pinned receipt company, target or complete duplicate inventory could not be verified. Overrides cannot bypass this refusal.");
           }
+          if (bankStatement)
+            assessBankStatementSnapshot(params, snapshot2);
           check();
           return { auth: auth2, snapshot: snapshot2 };
         };

@@ -505,6 +505,27 @@ describe("request-based receipt saving without DOM", () => {
   });
 });
 
+test("bank statement duplicate refusal preserves the actionable filename without uploading", async () => {
+  const h = harness(true, true);
+  const originals = h.snapshot.record!.fields.alkuperaiset as Record<
+    string,
+    { nimi: string }
+  >;
+  h.intent.file.fileName = Object.values(originals)[0]!.nimi;
+  await expect(h.run()).rejects.toThrow(
+    `already has an attachment named ${h.intent.file.fileName}`,
+  );
+  expect(h.calls).toHaveLength(0);
+});
+
+test("a target outside the verified save layout refuses before upload", async () => {
+  const h = harness(true, true);
+  h.snapshot.rawRecord!.name =
+    "projects/eu-lemonaid/databases/(default)/documents/customers/key-1/tositteet/existing-1";
+  await expect(h.run()).rejects.toThrow("storage path is not supported");
+  expect(h.calls).toHaveLength(0);
+});
+
 test("bank statement append previews without transfer then uploads and atomically saves additively", async () => {
   const h = harness(true, true);
   const original = structuredClone(h.snapshot.rawRecord!);

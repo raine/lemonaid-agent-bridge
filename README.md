@@ -425,8 +425,11 @@ lemonaid bank-statements append \
   --month 2026-07
 ```
 
-The preview reads only the specified statement for the configured company. It
-reports the canonical PDF path, filename, size, SHA-256 checksum, record ID, statement
+The preview reads only the specified statement for the configured company. If
+its storage path is not supported by the save contract, the bridge refuses
+before uploading; add the attachment in Lemonaid directly instead.
+
+The preview reports the canonical PDF path, filename, size, SHA-256 checksum, record ID, statement
 month, and active attachment count. It does not upload or save the PDF. The
 command rejects a filename already used by an existing attachment. Existing
 attachments do not include checksums, so the preview cannot detect an identical

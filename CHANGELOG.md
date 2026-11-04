@@ -3,6 +3,11 @@ title: Changelog
 description: Release notes for Lemonaid Agent Bridge.
 ---
 
+## Unreleased
+
+- Fix: Receipt listings, receipt details, and bank-statement duplicate checks
+  use the current Lemonaid receipt collection instead of failing with HTTP 403.
+
 ## v0.1.4 (2026-09-13)
 
 - Preview or directly append and save a PDF on an existing bank statement by

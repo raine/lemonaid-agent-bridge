@@ -527,12 +527,12 @@ export class ReceiptService {
             auth,
             intent,
           )) as unknown as ReceiptSnapshot;
-          if (bankStatement) assessBankStatementSnapshot(params, snapshot);
         } catch {
           throw new Error(
             "Pinned receipt company, target or complete duplicate inventory could not be verified. Overrides cannot bypass this refusal.",
           );
         }
+        if (bankStatement) assessBankStatementSnapshot(params, snapshot);
         check();
         return { auth, snapshot };
       };

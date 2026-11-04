@@ -584,8 +584,8 @@ export class LemonaidApi {
     const { documents, queriedMonths, queryWasFull } =
       await this.runMonthlyIndexQueries(
         auth,
-        `kuitit/${scope.customerId}`,
-        "kuitit",
+        `customers/${scope.customerKey}`,
+        "tositteet",
         from,
         to,
         queryLimit,
@@ -633,12 +633,12 @@ export class LemonaidApi {
     const document = decodeDocument(
       await this.getDocument(
         auth,
-        `kuitit/${scope.customerId}/kuitit/${recordId}`,
+        `customers/${scope.customerKey}/tositteet/${recordId}`,
       ),
     );
     const history = await this.runCollectionQuery(
       auth,
-      `kuitit/${scope.customerId}/kuitit/${recordId}`,
+      `customers/${scope.customerKey}/tositteet/${recordId}`,
       "historia",
       this.staticConfig.maxResults,
     );
@@ -659,7 +659,7 @@ export class LemonaidApi {
     const document = decodeDocument(
       await this.getDocument(
         auth,
-        `kuitit/${scope.customerId}/kuitit/${recordId}`,
+        `customers/${scope.customerKey}/tositteet/${recordId}`,
       ),
     );
     const sourcePath = `/api/1/kuitit/lataa/pdf/${recordId}`;
@@ -957,7 +957,7 @@ export class LemonaidApi {
     };
     if (params.recordId) {
       const id = validateRecordId(params.recordId);
-      const path = `kuitit/${scope.customerId}/kuitit/${id}`;
+      const path = `customers/${scope.customerKey}/tositteet/${id}`;
       const document = await this.getDocument(auth, path);
       if (
         document.name !==
@@ -1084,8 +1084,8 @@ export class LemonaidApi {
     const [from, to] = monthBounds(statementMonth);
     const { documents } = await this.runMonthlyIndexQueries(
       auth,
-      `kuitit/${scope.customerId}`,
-      "kuitit",
+      `customers/${scope.customerKey}`,
+      "tositteet",
       from,
       to,
       this.staticConfig.maxResults,
