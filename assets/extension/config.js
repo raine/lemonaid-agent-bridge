@@ -9,7 +9,7 @@ _LEMONAID_AGENT_BRIDGE_STATIC_CONFIG = Object.freeze({
     firebaseProjectId: "eu-lemonaid",
     nativeHostName: "app.lemonaid_agent_bridge",
     nativeProtocolVersion: 2,
-    extensionVersion: "0.1.5",
+    extensionVersion: "0.1.6",
     extensionBuildId: "__LEMONAID_EXTENSION_BUILD_ID__",
     maxResults: 2000,
     maxApiResponseBytes: 16 * 1024 * 1024,

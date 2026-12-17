@@ -3,6 +3,10 @@ title: Changelog
 description: Release notes for Lemonaid Agent Bridge.
 ---
 
+## v0.1.6 (2026-12-17)
+
+- Restore macOS and Linux release downloads and Homebrew updates.
+
 ## v0.1.5 (2026-12-17)
 
 - Fix invoice inventory and catalog sync failing with HTTP 403.
