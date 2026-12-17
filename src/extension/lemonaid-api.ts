@@ -737,7 +737,6 @@ export class LemonaidApi {
     const scope = await this.resolveScope(auth);
     const maxResults = this.boundedResults(params.maxResults);
     const queryLimit = Math.min(this.staticConfig.maxResults, maxResults + 1);
-    const customerParent = `laskut/${scope.customerId}`;
     const companyParent = `customers/${scope.customerKey}`;
     const [
       customerDocuments,
@@ -747,8 +746,18 @@ export class LemonaidApi {
       customerTypeaheadDocument,
       productTypeaheadDocument,
     ] = await Promise.all([
-      this.runCollectionQuery(auth, customerParent, "asiakkaat", queryLimit),
-      this.runCollectionQuery(auth, customerParent, "tuotteet", queryLimit),
+      this.runCollectionQuery(
+        auth,
+        companyParent,
+        "lasku-asiakkaat",
+        queryLimit,
+      ),
+      this.runCollectionQuery(
+        auth,
+        companyParent,
+        "lasku-tuotteet",
+        queryLimit,
+      ),
       this.runCollectionQuery(
         auth,
         companyParent,
@@ -761,11 +770,11 @@ export class LemonaidApi {
       ),
       this.getOptionalDocument(
         auth,
-        `laskut/${scope.customerId}_typeahead_asiakas`,
+        `${companyParent}/customer-laskut-typeahead-asiakas/${scope.customerKey}_laskut_typeahead_asiakas`,
       ),
       this.getOptionalDocument(
         auth,
-        `laskut/${scope.customerId}_typeahead_tuote`,
+        `${companyParent}/customer-laskut-typeahead-tuote/${scope.customerKey}_laskut_typeahead_tuote`,
       ),
     ]);
     const customers = customerDocuments.slice(0, maxResults);

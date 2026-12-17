@@ -229,11 +229,11 @@
       add("");
       const clean = input.replace(/[\u2000-\u206F\u2E00-\u2E7F\\'!"#$%&()*+,\-./:;<=>?@[\]^_`{|}~]/g, " ");
       for (const word of clean.replace(/\s+/g, " ").toLowerCase().split(" ")) {
-        let prefix2 = "";
+        let prefix = "";
         for (const char of word) {
-          prefix2 += char;
-          if (prefix2.length > level)
-            add(prefix2);
+          prefix += char;
+          if (prefix.length > level)
+            add(prefix);
         }
       }
       let prefix = "";
@@ -957,7 +957,6 @@
       const scope = await this.resolveScope(auth);
       const maxResults = this.boundedResults(params.maxResults);
       const queryLimit = Math.min(this.staticConfig.maxResults, maxResults + 1);
-      const customerParent = `laskut/${scope.customerId}`;
       const companyParent = `customers/${scope.customerKey}`;
       const [
         customerDocuments,
@@ -967,12 +966,12 @@
         customerTypeaheadDocument,
         productTypeaheadDocument
       ] = await Promise.all([
-        this.runCollectionQuery(auth, customerParent, "asiakkaat", queryLimit),
-        this.runCollectionQuery(auth, customerParent, "tuotteet", queryLimit),
+        this.runCollectionQuery(auth, companyParent, "lasku-asiakkaat", queryLimit),
+        this.runCollectionQuery(auth, companyParent, "lasku-tuotteet", queryLimit),
         this.runCollectionQuery(auth, companyParent, "customer-laskut-toistuvat", queryLimit),
         this.getOptionalDocument(auth, `${companyParent}/customer-invoices-settings/${scope.customerKey}`),
-        this.getOptionalDocument(auth, `laskut/${scope.customerId}_typeahead_asiakas`),
-        this.getOptionalDocument(auth, `laskut/${scope.customerId}_typeahead_tuote`)
+        this.getOptionalDocument(auth, `${companyParent}/customer-laskut-typeahead-asiakas/${scope.customerKey}_laskut_typeahead_asiakas`),
+        this.getOptionalDocument(auth, `${companyParent}/customer-laskut-typeahead-tuote/${scope.customerKey}_laskut_typeahead_tuote`)
       ]);
       const customers = customerDocuments.slice(0, maxResults);
       const products = productDocuments.slice(0, maxResults);
@@ -1842,7 +1841,7 @@ Content-Type: application/pdf\r
     if (!value || typeof value !== "object")
       return fail();
     const journal = value;
-    const id = (value2) => typeof value2 === "string" && /^[A-Za-z0-9_-]{1,160}$/.test(value2);
+    const id = (value) => typeof value === "string" && /^[A-Za-z0-9_-]{1,160}$/.test(value);
     if (!id(journal.id) || !journal.ids || ![
       journal.ids.receipt,
       journal.ids.original,
@@ -1903,8 +1902,8 @@ Content-Type: application/pdf\r
       const ordered = inventory.active.sort((a, b) => a.original.localeCompare(b.original) || a.order - b.order);
       if (ordered.some((page, index) => page.order !== index + 1))
         return fail();
-      const newPages = Object.entries(inventory.pages).filter(([, value2]) => {
-        const fields = value2.mapValue.fields;
+      const newPages = Object.entries(inventory.pages).filter(([, value]) => {
+        const fields = value.mapValue.fields;
         return fields.alkuperaisenAvain?.stringValue === journal.ids.original;
       });
       if (newPages.length !== intent.file.pages || newPages.some(([key]) => !Array.from({ length: intent.file.pages }, (_, index) => `${journal.ids.original}_${index + 1}`).includes(key)))
@@ -1930,7 +1929,7 @@ Content-Type: application/pdf\r
           type: "tosite",
           poistettu: false
         });
-        if (Object.entries(requested).some(([key, value2]) => !plan.expected.fields[key] || !sameValue(value2, plan.expected.fields[key])) || !sameFields(encodeFields({ firestoreKey: journal.ids.receipt }), plan.mapping.fields))
+        if (Object.entries(requested).some(([key, value]) => !plan.expected.fields[key] || !sameValue(value, plan.expected.fields[key])) || !sameFields(encodeFields({ firestoreKey: journal.ids.receipt }), plan.mapping.fields))
           return fail();
       }
     } catch {
@@ -2133,18 +2132,18 @@ Content-Type: application/pdf\r
           throw new Error("Pinned authentication document unavailable.");
         const readScope = async () => {
           check();
-          let auth2;
-          let snapshot2;
+          let auth;
+          let snapshot;
           try {
-            auth2 = await this.tabs.requestAuth(tabId, pin.documentId);
-            snapshot2 = await this.api.receiptSaveSnapshot(auth2, intent);
+            auth = await this.tabs.requestAuth(tabId, pin.documentId);
+            snapshot = await this.api.receiptSaveSnapshot(auth, intent);
           } catch {
             throw new Error("Pinned receipt company, target or complete duplicate inventory could not be verified. Overrides cannot bypass this refusal.");
           }
           if (bankStatement)
-            assessBankStatementSnapshot(params, snapshot2);
+            assessBankStatementSnapshot(params, snapshot);
           check();
-          return { auth: auth2, snapshot: snapshot2 };
+          return { auth, snapshot };
         };
         const { auth, snapshot } = await readScope();
         const transport = new ReceiptTransport(auth, signal);
@@ -2844,9 +2843,9 @@ Content-Type: application/pdf\r
         database.close();
       }
     };
-    const decodeUid = (token2) => {
+    const decodeUid = (token) => {
       try {
-        const encoded = token2.split(".")[1];
+        const encoded = token.split(".")[1];
         if (!encoded)
           return null;
         const padded = encoded.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(encoded.length / 4) * 4, "=");

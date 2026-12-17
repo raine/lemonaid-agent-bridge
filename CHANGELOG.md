@@ -5,6 +5,8 @@ description: Release notes for Lemonaid Agent Bridge.
 
 ## Unreleased
 
+- Fix: Invoice inventory uses the current customer, product, and typeahead
+  paths so catalog sync does not query obsolete collections that return HTTP 403.
 - Fix: Receipt listings, receipt details, and bank-statement duplicate checks
   use the current Lemonaid receipt collection instead of failing with HTTP 403.
 
