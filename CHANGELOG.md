@@ -3,6 +3,13 @@ title: Changelog
 description: Release notes for Lemonaid Agent Bridge.
 ---
 
+## v0.1.7 (2026-12-17)
+
+- Refresh authorized fiscal-year ledgers after locking to capture post-close
+  transactions and corrections. Existing archives refresh affected years once;
+  no migration is required.
+- Avoid false payroll inventory-change failures caused by IBAN display spacing.
+
 ## v0.1.6 (2026-12-17)
 
 - Restore macOS and Linux release downloads and Homebrew updates.
