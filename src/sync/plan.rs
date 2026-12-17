@@ -355,6 +355,36 @@ pub fn has_scope(state: &ArchiveState, key: &str) -> bool {
     state.scopes.iter().any(|scope| scope.key == key)
 }
 
+pub fn has_locked_ledger_capture(state: &ArchiveState, key: &str) -> bool {
+    state.scopes.iter().any(|scope| {
+        scope.key == key
+            && scope
+                .cursor
+                .as_ref()
+                .and_then(|cursor| cursor.get("lockedAtCapture"))
+                .and_then(Value::as_bool)
+                == Some(true)
+    })
+}
+
+pub fn should_capture_ledger_year(
+    state: &ArchiveState,
+    year: &FiscalYear,
+    baseline: bool,
+    today: &str,
+) -> bool {
+    if !year.ledger_authorized || (!baseline && year.starts_on.as_str() > today) {
+        return false;
+    }
+
+    let key = format!("ledger:{}_{}", year.starts_on, year.ends_on);
+    if year.locked {
+        !has_locked_ledger_capture(state, &key)
+    } else {
+        !baseline || !has_scope(state, &key)
+    }
+}
+
 fn accounting_months(value: &Value) -> BTreeMap<String, String> {
     value
         .pointer("/status/fields")
@@ -422,6 +452,53 @@ mod tests {
         }];
         let months = baseline_months(&years, NaiveDate::from_ymd_opt(2023, 1, 2).unwrap()).unwrap();
         assert_eq!(months, vec!["2022-10", "2022-11", "2022-12", "2023-01"]);
+    }
+
+    #[test]
+    fn locked_ledger_refresh_requires_a_successful_capture_while_locked() {
+        let mut state = ArchiveState {
+            contract_version: 2,
+            archive_schema_version: 1,
+            company_business_id: "1234567-8".into(),
+            baseline_complete: true,
+            authorize_new_ledger_years: true,
+            latest_run: None,
+            scopes: vec![],
+            records: vec![],
+            files: vec![],
+            fiscal_years: vec![],
+        };
+        let key = "ledger:2025-10-01_2026-09-30";
+        let mut year = FiscalYear {
+            provider_id: "year-2026".into(),
+            label: "2026".into(),
+            starts_on: "2025-10-01".into(),
+            ends_on: "2026-09-30".into(),
+            locked: false,
+            ledger_authorized: true,
+            accounts: vec![],
+        };
+        let today = "2026-12-17";
+
+        assert!(should_capture_ledger_year(&state, &year, false, today));
+        state.scopes.push(Scope {
+            key: key.into(),
+            last_checked_at: Some("2026-08-26T14:32:36Z".into()),
+            cursor: Some(json!({"lockedAtCapture":false})),
+        });
+
+        year.locked = true;
+        assert!(should_capture_ledger_year(&state, &year, false, today));
+        // A failed refresh leaves the previous successful scope unchanged.
+        assert!(should_capture_ledger_year(&state, &year, false, today));
+
+        state.scopes[0].cursor = Some(json!({"lockedAtCapture":true}));
+        assert!(!should_capture_ledger_year(&state, &year, false, today));
+
+        state.scopes[0].cursor = None;
+        assert!(should_capture_ledger_year(&state, &year, false, today));
+        year.ledger_authorized = false;
+        assert!(!should_capture_ledger_year(&state, &year, false, today));
     }
 
     #[test]

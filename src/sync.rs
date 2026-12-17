@@ -29,7 +29,7 @@ use self::capture::{
 use self::derive::{MonthlyReports, canonical_sha256, derive_ledger, report_accounts};
 use self::plan::{
     Archive, ArchiveState, FiscalYear, PreviousRecord, baseline_months, fiscal_years_from_profile,
-    has_scope, select_incremental_months,
+    has_scope, select_incremental_months, should_capture_ledger_year,
 };
 
 #[derive(Args)]
@@ -152,16 +152,7 @@ pub async fn run(args: SyncArgs, config: &BridgeConfig) -> Result<()> {
     let mut ledger_years = state
         .fiscal_years
         .iter()
-        .filter(|year| year.ledger_authorized)
-        .filter(|year| baseline || year.starts_on <= today_text)
-        .filter(|year| {
-            baseline
-                || !year.locked
-                || !has_scope(
-                    &state,
-                    &format!("ledger:{}_{}", year.starts_on, year.ends_on),
-                )
-        })
+        .filter(|year| should_capture_ledger_year(&state, year, baseline, &today_text))
         .cloned()
         .collect::<Vec<_>>();
     ledger_years.sort_by(|left, right| left.starts_on.cmp(&right.starts_on));
@@ -170,10 +161,6 @@ pub async fn run(args: SyncArgs, config: &BridgeConfig) -> Result<()> {
             "ledger {} to {}: starting",
             year.starts_on, year.ends_on
         ));
-        let key = format!("ledger:{}_{}", year.starts_on, year.ends_on);
-        if baseline && has_scope(&state, &key) {
-            continue;
-        }
         let result = preserve_unit_failure(
             &archive,
             execute_ledger(&archive, &state, config, &client, &year, &portal_version),
@@ -604,6 +591,7 @@ async fn execute_records(
         end_count: None,
         end_canonical_sha256: None,
         end_evidence_relative: None,
+        locked_at_capture: None,
     });
     let warnings = if invoice_count > 0 {
         vec![json!({
@@ -844,6 +832,7 @@ async fn execute_ledger(
         end_count: None,
         end_canonical_sha256: None,
         end_evidence_relative: None,
+        locked_at_capture: Some(year.locked),
     };
     let income_control = scope(
         &format!("{unit}:income-control"),
@@ -1241,6 +1230,7 @@ struct CapturedScope {
     end_count: Option<usize>,
     end_canonical_sha256: Option<String>,
     end_evidence_relative: Option<String>,
+    locked_at_capture: Option<bool>,
 }
 
 impl CapturedScope {
@@ -1262,14 +1252,18 @@ impl CapturedScope {
     }
 
     fn scope_json(&self, run_id: &str) -> Value {
+        let mut cursor = json!({
+            "periodStart":self.period_start,
+            "periodEnd":self.period_end,
+            "rawJsonPath":self.source_path(run_id)
+        });
+        if let Some(locked) = self.locked_at_capture {
+            cursor["lockedAtCapture"] = json!(locked);
+        }
         json!({
             "key":self.key,
             "canonicalSha256":self.canonical_sha256,
-            "cursorJson":{
-                "periodStart":self.period_start,
-                "periodEnd":self.period_end,
-                "rawJsonPath":self.source_path(run_id)
-            }
+            "cursorJson":cursor
         })
     }
 
@@ -1326,6 +1320,7 @@ fn scope(
         end_count: None,
         end_canonical_sha256: None,
         end_evidence_relative: None,
+        locked_at_capture: None,
     })
 }
 
@@ -2317,6 +2312,98 @@ fn preserve_failure(root: &Path, workspace: &Path, error: &anyhow::Error) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ledger_scope_persists_lock_status_in_its_archive_cursor() {
+        let open = CapturedScope {
+            key: "ledger:2025-10-01_2026-09-30".into(),
+            period_start: Some("2025-10-01".into()),
+            period_end: Some("2026-09-30".into()),
+            count: 0,
+            canonical_sha256: "digest".into(),
+            evidence_relative: "evidence/reports/full-income.json".into(),
+            captured_at: "2026-08-26T14:32:36Z".into(),
+            end_count: None,
+            end_canonical_sha256: None,
+            end_evidence_relative: None,
+            locked_at_capture: Some(false),
+        };
+        let locked = CapturedScope {
+            locked_at_capture: Some(true),
+            ..open.clone()
+        };
+
+        assert_eq!(
+            open.scope_json("run-open")["cursorJson"]["lockedAtCapture"],
+            false
+        );
+        assert_eq!(
+            locked.scope_json("run-locked")["cursorJson"]["lockedAtCapture"],
+            true
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_ledger_capture_does_not_commit_a_locked_marker() {
+        let temporary = tempfile::tempdir().unwrap();
+        crate::archive::initialize(temporary.path(), "1234567-8", Some("Example Oy")).unwrap();
+        let archive = Archive::load(temporary.path()).unwrap();
+        let sql = "INSERT INTO runs(
+                run_key,source_system,started_at,completed_at,status,company_id
+            ) VALUES(
+                'open-ledger-fixture','Lemonaid','2026-08-26T14:32:00Z',
+                '2026-08-26T14:32:36Z','complete','1234567-8'
+            );
+            INSERT INTO sync_scopes(
+                source_system,scope_key,last_successful_run_id,last_checked_at,
+                source_state_hash,cursor_json
+            ) SELECT 'Lemonaid','ledger:2025-10-01_2026-09-30',id,
+                     '2026-08-26T14:32:36Z','fixture-digest',
+                     '{\"lockedAtCapture\":false}'
+              FROM runs WHERE run_key='open-ledger-fixture';";
+        let output = Command::new("sqlite3")
+            .arg(archive.database().unwrap())
+            .arg(sql)
+            .current_dir(temporary.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let state = archive.state().unwrap();
+        let result = preserve_unit_failure::<(), _>(&archive, async {
+            prepare_workspace(&archive, "ledger:2025-10-01_2026-09-30", &state)?;
+            anyhow::bail!("fixture report failure")
+        })
+        .await;
+        assert!(result.is_err());
+
+        let state = archive.state().unwrap();
+        let scope = state
+            .scopes
+            .iter()
+            .find(|scope| scope.key == "ledger:2025-10-01_2026-09-30")
+            .unwrap();
+        assert_eq!(scope.cursor.as_ref().unwrap()["lockedAtCapture"], false);
+        let year = FiscalYear {
+            provider_id: "year-2026".into(),
+            label: "2026".into(),
+            starts_on: "2025-10-01".into(),
+            ends_on: "2026-09-30".into(),
+            locked: true,
+            ledger_authorized: true,
+            accounts: vec![],
+        };
+        assert!(should_capture_ledger_year(
+            &state,
+            &year,
+            false,
+            "2026-12-17"
+        ));
+    }
 
     #[test]
     fn merges_report_batches_without_losing_accounts() {

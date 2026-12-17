@@ -264,6 +264,49 @@ mod tests {
     }
 
     #[test]
+    fn template_state_query_roundtrips_locked_ledger_capture_metadata() {
+        let temporary = tempfile::tempdir().unwrap();
+        initialize(temporary.path(), "1234567-8", Some("Example Oy")).unwrap();
+        let archive = crate::sync::plan::Archive::load(temporary.path()).unwrap();
+        let sql = "BEGIN IMMEDIATE;
+            INSERT INTO runs(run_key,source_system,started_at,completed_at,status,company_id)
+            VALUES('locked-ledger-fixture','Lemonaid','2026-09-30T12:00:00Z',
+                   '2026-09-30T12:01:00Z','complete','1234567-8');
+            INSERT INTO fiscal_years(provider_record_id,label,starts_on,ends_on,locked,captured_at)
+            VALUES('fy-2026','2026','2025-10-01','2026-09-30',1,'2026-09-30T12:01:00Z');
+            INSERT INTO ledger_sync_authorizations(
+                fiscal_year_id,source_system,contract_version,authorized_at,evidence
+            ) VALUES(1,'Lemonaid',2,'2026-08-26T12:00:00Z','fixture/profile.json');
+            INSERT INTO sync_scopes(
+                source_system,scope_key,last_successful_run_id,last_checked_at,
+                source_state_hash,cursor_json
+            ) VALUES(
+                'Lemonaid','ledger:2025-10-01_2026-09-30',1,'2026-09-30T12:01:00Z',
+                'fixture-digest','{\"lockedAtCapture\":true}'
+            );
+            COMMIT;";
+        let output = Command::new("sqlite3")
+            .arg(archive.database().unwrap())
+            .arg(sql)
+            .current_dir(temporary.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let state = archive.state().unwrap();
+        let scope = state
+            .scopes
+            .iter()
+            .find(|scope| scope.key == "ledger:2025-10-01_2026-09-30")
+            .unwrap();
+        assert_eq!(scope.cursor.as_ref().unwrap()["lockedAtCapture"], true);
+    }
+
+    #[test]
     fn stale_lock_files_do_not_block_a_new_owner() {
         let temporary = tempfile::tempdir().unwrap();
         fs::write(temporary.path().join(".lemonaid-sync.lock"), "stale\n").unwrap();
