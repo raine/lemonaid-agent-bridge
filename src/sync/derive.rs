@@ -34,6 +34,9 @@ fn canonicalize_at(value: &Value, path: &mut Vec<String>) -> Value {
                 .map(|item| canonicalize_at(item, path))
                 .collect(),
         ),
+        Value::String(s) if path.as_slice() == ["settings", "partner", "info", "ibanNumber"] => {
+            Value::String(s.replace(' ', ""))
+        }
         _ => value.clone(),
     }
 }
@@ -576,6 +579,17 @@ mod tests {
                 "settings":{"fields":{"name":"kept"}},
                 "updateTime":"kept"
             })
+        );
+    }
+
+    #[test]
+    fn partner_iban_spacing_is_not_an_inventory_change() {
+        let inventory = |iban| json!({"settings":{"partner":{"info":{"ibanNumber":iban}}}});
+        assert_eq!(canonicalize(&inventory("FI12 3456")), inventory("FI123456"));
+        assert_ne!(canonicalize(&inventory("FI12 3456")), inventory("FI123457"));
+        assert_eq!(
+            canonicalize(&json!({"ibanNumber":"A B"})),
+            json!({"ibanNumber":"A B"})
         );
     }
 
