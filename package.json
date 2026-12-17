@@ -4,9 +4,9 @@
   "description": "Chrome extension tooling for Lemonaid Agent Bridge.",
   "private": true,
   "type": "module",
-  "packageManager": "bun@1.3.13",
+  "packageManager": "bun@1.4.4",
   "scripts": {
-    "build": "rm -rf dist/extension target/extension-tsgo && tsgo -p tsconfig.extension.json --outDir target/extension-tsgo && mkdir -p dist/extension && cp target/extension-tsgo/extension/config.js target/extension-tsgo/extension/content.js dist/extension/ && bun build src/extension/background.ts --target browser --format iife --banner '\"use strict\";' --outfile dist/extension/background.js && cp src/extension/manifest.json dist/extension/manifest.json",
+    "build": "bun scripts/check-bun-version.mjs && rm -rf dist/extension target/extension-tsgo && tsgo -p tsconfig.extension.json --outDir target/extension-tsgo && mkdir -p dist/extension && cp target/extension-tsgo/extension/config.js target/extension-tsgo/extension/content.js dist/extension/ && bun build src/extension/background.ts --target browser --format iife --banner '\"use strict\";' --outfile dist/extension/background.js && cp src/extension/manifest.json dist/extension/manifest.json",
     "check:artifacts": "bun run build && bun scripts/check-extension-artifacts.mjs",
     "check:format": "oxfmt --check src/extension package.json tsconfig.json tsconfig.extension.json tsconfig.extension-test.json .oxfmtrc.json .oxlintrc.json",
     "check:lint": "oxlint src/extension --type-aware --deny-warnings",
